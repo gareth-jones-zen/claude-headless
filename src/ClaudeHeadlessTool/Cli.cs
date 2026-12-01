@@ -652,8 +652,15 @@ public static class Cli
         var lines = new List<string>();
         if (job.Frontmatter.Count > 0)
         {
+            // Each filled line made to read (0.7.0): whatever a value holds ("FW: ..."), the line is quoted if it must be.
+            var header = Jobs.Header(job.Frontmatter.Select(f => Jobs.Fill(f, Value, single: true)).OfType<string>());
+            foreach (var key in header.Quoted)
+                log($"job {job.Name}: frontmatter line '{key}' quoted");
+            if (header.Left.Count > 0)
+                return Failed(settings, job, Value, values, "the frontmatter doesn't read: " + string.Join("; ", header.Left.Select(p =>
+                    $"line '{p.Key ?? p.Text}': {p.What}")), log, host);
             lines.Add("---");
-            lines.AddRange(job.Frontmatter.Select(f => Jobs.Fill(f, Value, single: true)).OfType<string>());
+            lines.AddRange(header.Lines);
             lines.Add("---");
             if (job.BodyTemplate is not null && job.Marker is null)
                 lines.Add("");

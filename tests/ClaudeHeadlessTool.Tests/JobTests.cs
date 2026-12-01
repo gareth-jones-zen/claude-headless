@@ -93,9 +93,10 @@ public sealed class JobTests : IDisposable
         var (code, output, _) = Run();
         Assert.Equal(0, code);
         Assert.Contains("out/2026-11-13.md", output.Replace('\\', '/'));
+        Assert.Contains("job marketing: frontmatter line 'source' quoted", output);   // "FW: " in the subject
         Assert.Equal(
             "---\n" +
-            "source: john.lyons@example.com \"FW: ExCo Marketing update - 13/11\", received 14 Nov 2026\n" +
+            "source: 'john.lyons@example.com \"FW: ExCo Marketing update - 13/11\", received 14 Nov 2026'\n" +
             "chat: Marketing chat\n" +
             "status: draft\n" +
             "left-out: Social stats; The awards dinner\n" +
@@ -126,6 +127,42 @@ public sealed class JobTests : IDisposable
         Assert.True(File.Exists(Input));   // kept
         Assert.False(File.Exists(Path.Combine(dir, "queue", "pending.json")));
     }
+
+    [Fact]
+    public void Every_frontmatter_line_reads_whatever_the_reply_puts_in_it()
+    {
+        reply = "POST:\nFrom 13/11:\n- A post\nLEFT OUT:\n- [Draft] notes - see #3\nCHECK:\n- Is it Thursday: the email says so?\n";
+        WriteInput("RE: FW: 'Marketing' #4 - 13/11");
+        var (code, output, _) = Run();
+        Assert.Equal(0, code);
+        var text = File.ReadAllText(Path.Combine(dir, "out", "2026-11-13.md"));
+        Assert.Empty(BackgroundTools.Frontmatter.Frontmatter.Check(text));
+        var header = BackgroundTools.Frontmatter.Frontmatter.Read(text);
+        Assert.Equal("john.lyons@example.com \"RE: FW: 'Marketing' #4 - 13/11\", received 14 Nov 2026", header.Get("source"));
+        Assert.Equal("[Draft] notes - see #3", header.Get("left-out"));
+        Assert.Equal("Is it Thursday: the email says so?", header.Get("check"));
+        Assert.Contains("status: draft\n", text);   // a line that reads already is left as it was
+        Assert.Contains("frontmatter line 'left-out' quoted", output);
+        Assert.Contains("frontmatter line 'check' quoted", output);
+    }
+
+    [Fact]
+    public void A_frontmatter_line_that_cant_be_fixed_fails_the_job()
+    {
+        var config = Path.Combine(dir, "config.toml");
+        File.WriteAllText(config, File.ReadAllText(config).Replace("\"status: draft\",", "\"status: draft\", \"status: {CHECK}?\",", StringComparison.Ordinal));
+        reply = "POST:\nFrom 13/11:\n- A post\nLEFT OUT:\n- none\nCHECK:\n- Something\n";
+        var (code, _, err) = Run();
+        Assert.Equal(1, code);
+        Assert.Contains("the frontmatter doesn't read: line 'status': 'status' appears twice (first on line 4)", err);
+        Assert.False(File.Exists(Path.Combine(dir, "out", "2026-11-13.md")));
+        Assert.Equal("failed", (string?)Assert.Single(Queue())!["type"]);
+        Assert.True(File.Exists(Input));
+    }
+
+    [Fact]
+    public void A_value_with_line_breaks_stays_on_its_line() =>
+        Assert.Equal("a: one two", ClaudeHeadlessTool.Jobs.Fill("a: {x}", _ => "one\r\ntwo\n", single: true));
 
     [Fact]
     public void A_reply_of_the_wrong_shape_is_a_failed_item_and_the_input_is_kept()

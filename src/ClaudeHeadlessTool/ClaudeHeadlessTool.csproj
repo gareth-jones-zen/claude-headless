@@ -5,6 +5,7 @@
     <ProjectReference Include="$(BackgroundToolsLib)src\RepoCommit\RepoCommit.csproj" />
     <ProjectReference Include="$(BackgroundToolsLib)src\ReviewQueue\ReviewQueue.csproj" />
     <ProjectReference Include="$(BackgroundToolsLib)src\PyCompat\PyCompat.csproj" />
+    <ProjectReference Include="$(BackgroundToolsLib)src\Frontmatter\Frontmatter.csproj" />
     <PackageReference Include="Tomlyn" Version="2.11.1" />
   </ItemGroup>
   <ItemGroup>

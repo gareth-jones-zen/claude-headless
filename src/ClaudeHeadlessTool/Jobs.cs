@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using BackgroundTools.Frontmatter;
 using PyCompat;
 using RepoCommit;
 using Tomlyn;
@@ -422,7 +423,7 @@ public static partial class Jobs
                 _ => format is not null && Iso(v.ToString()!) is { } parsed ? parsed.DateTime.ToString(format, CultureInfo.InvariantCulture) : v.ToString()!,
             };
             if (single)
-                shown = shown.Trim();
+                shown = shown.ReplaceLineEndings(" ").Trim();
             if (shown.Length == 0 && m.Groups[3].Success)
                 shown = m.Groups[3].Value;
             if (shown.Length == 0)
@@ -430,6 +431,21 @@ public static partial class Jobs
             return shown;
         });
         return optional && empty ? null : text;
+    }
+
+    /// <summary>A job's frontmatter lines, as filled, made to read (0.7.0): each line background-tools-lib's Frontmatter
+    /// can fix is re-written with its value quoted (Quoted names their keys); what it can't fix (a line that isn't
+    /// "key: value", a key given twice) is Left, and fails the job.</summary>
+    public static (List<string> Lines, List<string> Quoted, IReadOnlyList<FrontmatterProblem> Left) Header(IEnumerable<string> filled)
+    {
+        var lines = filled.ToList();
+        if (lines.Count == 0)
+            return (lines, [], []);
+        var repair = Frontmatter.Repair("---\n" + string.Join("\n", lines) + "\n---\n");
+        if (!repair.Changed)
+            return (lines, [], repair.Left);
+        var parts = repair.Text.Split('\n');
+        return (parts[1..^2].ToList(), repair.Fixed.Select(p => p.Key ?? $"line {p.Line - 1}").ToList(), repair.Left);
     }
 
     /// <summary>{name:json} (0.6.0): a value as JSON, for a command that takes JSON: text as a JSON string, a list as an

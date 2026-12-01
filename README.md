@@ -67,6 +67,14 @@ settings, so a new kind of job is a new table, not new code. Something (a mail-t
 - **If the output is already there**, it does nothing. **At the usage limit** the job puts itself back on the queue
   for after the reset. **A reply of the wrong shape**, or Claude failing, adds the `failed` item and exits 1, keeping
   the input for a rerun. **`--out FILE`** writes there instead: no commit, no item, the input kept.
+- **Every frontmatter line reads, whatever went into it (0.7.0).** Templates fill values in as they are, so a
+  forwarded email's subject (`"FW: Update"`) or a reply section with `: ` in it would make a line YAML can't read. Each
+  line is checked after it's filled (background-tools-lib's `Frontmatter`), and one that doesn't read has its value
+  quoted, `source: 'alex@example.com "FW: Update", received 3 Dec 2026'`, with "frontmatter line 'source' quoted" in
+  the log; a line that reads is left exactly as filled, and a value's line breaks become spaces. So templates need no
+  quoting of their own. A line that quoting can't fix (one that isn't `key: value`, a key given twice) fails the job as
+  a reply of the wrong shape does, naming the line. `{x:json}` still writes a JSON string, which is always a valid
+  value, and is still the right choice where a command reads the value back (the receipts below).
 
 ```toml
 base = "base-config.toml"       # optional: shared settings; [git] and [review] can come from it
