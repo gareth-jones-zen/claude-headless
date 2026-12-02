@@ -125,7 +125,10 @@ public static class Schedules
 
     private sealed record State(List<string> Settings, Dictionary<string, string> Last);
 
-    private static State Read(string home)
+    /// <summary>The record, or an empty one if there's none or it can't be read. <paramref name="strict"/> (the check,
+    /// 0.8.0): a file held open by another program is thrown rather than read as empty, so the check is retried (Settle)
+    /// rather than starting every schedule afresh and writing the empty record back.</summary>
+    private static State Read(string home, bool strict = false)
     {
         try
         {
@@ -134,7 +137,7 @@ public static class Schedules
                     o["settings"] is JsonArray s ? s.Select(x => x?.ToString() ?? "").Where(x => x.Length > 0).ToList() : [],
                     o["last"] is JsonObject l ? l.ToDictionary(kv => kv.Key, kv => kv.Value?.ToString() ?? "") : []);
         }
-        catch (Exception error) when (error is IOException or JsonException)
+        catch (Exception error) when (error is JsonException || (error is IOException && !(strict && Transient.Is(error))))
         {
         }
         return new State([], []);
@@ -153,7 +156,7 @@ public static class Schedules
         };
         var temp = $"{StateFile(home)}.{Environment.ProcessId}.tmp";
         File.WriteAllText(temp, data.ToJsonString(new JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
-        File.Move(temp, StateFile(home), overwrite: true);
+        AtomicFile.Replace(temp, StateFile(home), "claude-headless's record of when each schedule last ran");
     }
 
     private static DateTime? Parse(string iso) =>
@@ -199,7 +202,7 @@ public static class Schedules
         Func<IEnumerable<string>, string, bool> queue, Action<string> log)
     {
         using var held = Locks.Exclusive(LockName(home), 60, "schedule check");
-        var state = Read(home);
+        var state = Read(home, strict: true);
         var files = state.Settings.ToList();
         if (extra is not null && !files.Contains(extra, StringComparer.OrdinalIgnoreCase))
             files.Add(extra);

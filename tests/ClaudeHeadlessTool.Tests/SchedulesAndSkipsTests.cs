@@ -244,6 +244,52 @@ public sealed class SchedulesAndSkipsTests : IDisposable
         Assert.Contains("No settings file's schedules are on", At(new DateTime(2027, 2, 3, 8, 0, 0), "schedule", "status").Out);
     }
 
+    private sealed class Woke(DateTime utc) : WinBackground.IWakeSource
+    {
+        public DateTime? LastWakeUtc() => utc;
+        public DateTime? LogonUtc() => null;
+    }
+
+    [Fact]
+    public void A_schedule_check_that_meets_a_held_record_just_after_a_wake_is_tried_again_and_queues_once()
+    {
+        new JobQueue(Home).Remember(DateTimeOffset.Now.AddHours(3));   // a usage limit, so run-queue runs nothing
+        Assert.Equal(0, At(new DateTime(2026, 11, 19, 10, 0, 0), "--config", Config, "schedule", "on").Code);
+        var record = new FileStream(Schedules.StateFile(Home), FileMode.Open, FileAccess.Read, FileShare.None);   // antivirus, on waking
+        var waits = new List<TimeSpan>();
+        var output = new StringWriter { NewLine = "\n" };
+        var host = Host(output, new DateTime(2026, 12, 2, 8, 5, 0));
+        var clock = DateTime.UtcNow;
+        Cli.Run(["run-queue"], new CliHost
+        {
+            Out = host.Out, Err = host.Err, Env = host.Env, Queue = host.Queue, Claude = host.Claude, Notify = host.Notify,
+            Now = host.Now, ScheduledExe = host.ScheduledExe, LogEcho = output,
+            Settling = new WinBackground.Settling(new Woke(clock.AddSeconds(-40)), () => clock, TimeSpan.Zero),
+            Delay = (wait, _) =>
+            {
+                waits.Add(wait);
+                clock += wait;
+                record.Dispose();
+                return Task.CompletedTask;
+            },
+        });
+        record.Dispose();
+        Assert.Equal([TimeSpan.FromSeconds(15)], waits);
+        Assert.Contains("settle: held, not notified: schedule check failed", output.ToString());
+        Assert.Contains("settle: schedule check worked on try 2", output.ToString());
+        Assert.Single(new JobQueue(Home).Pending());
+        Assert.Single(Schedules.Recorded(Home));   // the record wasn't read as empty and written back
+    }
+
+    [Fact]
+    public void Settle_minutes_is_read_and_checked()
+    {
+        File.WriteAllText(Config, "settle_minutes = 0\n" + File.ReadAllText(Config));
+        Assert.Equal(0, JobsConfig.Load(Config, _ => null).SettleMinutes);
+        File.WriteAllText(Config, File.ReadAllText(Config).Replace("settle_minutes = 0", "settle_minutes = 61"));
+        Assert.Contains("settle_minutes should be a whole number", Assert.Throws<UsageException>(() => JobsConfig.Load(Config, _ => null)).Message);
+    }
+
     [Fact]
     public void Settings_that_misuse_the_new_keys_are_refused()
     {

@@ -54,6 +54,13 @@ public sealed class CliHost
         info.ArgumentList.Add("run-queue");
         System.Diagnostics.Process.Start(info)?.Dispose();
     };
+
+    /// <summary>Where run-queue's schedule check learns of the last wake or logon (0.8.0): the machine's own unless a test
+    /// gives one.</summary>
+    public Settling? Settling { get; init; }
+
+    /// <summary>The wait between a held schedule check's tries; Task.Delay unless a test records it.</summary>
+    public Func<TimeSpan, CancellationToken, Task>? Delay { get; init; }
 }
 
 /// <summary>claude-headless: the seat's queue of Claude Code jobs (status, run-queue, autostart: background-tools-lib's
@@ -116,16 +123,33 @@ public static class Cli
             return QueueJob(args.Skip(1).ToList(), config, host);
         if (args.Count == 1 && args[0] == "run-queue")
         {
-            // The scheduled jobs that are due go on the queue first, so this run starts them.
+            // The scheduled jobs that are due go on the queue first, so this run starts them. Just after a wake or logon a
+            // check that fails for a passing reason (a file held open, OneDrive not ready) is tried again quietly (0.8.0);
+            // a retry queues nothing twice, as the queue keeps one of each job and its input is named by when it fell due.
             var log = Logger.Create(host.Queue.LogFile, host.LogEcho);
             try
             {
-                Schedules.Check(host.Queue.Home, config is null ? null : Path.GetFullPath(config), host.Now(), host.Env, host.ScheduledExe,
-                    (argv, cwd) => host.Queue.Add(argv, cwd), log);
+                TimeSpan? window = null;
+                if (config is not null)
+                {
+                    try
+                    {
+                        window = TimeSpan.FromMinutes(JobsConfig.Load(config, host.Env).SettleMinutes);
+                    }
+                    catch (Exception)
+                    {
+                        // the check logs a settings file it can't read
+                    }
+                }
+                Settle.Run(() => Schedules.Check(host.Queue.Home, config is null ? null : Path.GetFullPath(config), host.Now(), host.Env,
+                    host.ScheduledExe, (argv, cwd) => host.Queue.Add(argv, cwd), log), log, new SettleOptions
+                {
+                    What = "schedule check", Window = window, Settling = host.Settling, Delay = host.Delay,
+                });
             }
             catch (Exception error)
             {
-                log($"schedule: check failed: {error.GetType().Name}: {error.Message}");
+                log($"schedule: check failed: {FailureText.Line(error)}{Settle.Note(error)}");
             }
         }
         if (args.Count == 0 || args[0] != "job")
@@ -166,7 +190,7 @@ public static class Cli
         }
         catch (Exception error)
         {
-            host.Err.WriteLine($"{error.GetType().Name}: {error.Message}");
+            host.Err.WriteLine(FailureText.Line(error));
             return 1;
         }
     }

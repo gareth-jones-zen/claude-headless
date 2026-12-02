@@ -42,6 +42,22 @@ so a run can't check them, and the queue runs whenever it's due. **A change take
 again**: the registered task records its schedule, and `autostart status` says when the settings no longer match it.
 The old `--every N` and `--after-unlock N` flags still work, but not together with the same key in `[schedule]`.
 
+**Where the task lives (0.8.0).** In Task Scheduler's `\right-hand\<username>\` folder (`RIGHT_HAND_TASK_FOLDER`
+overrides it), and `autostart on` and `off` change only a task that runs this copy's exe, or one whose exe has gone
+(background-tools-lib's "Tasks in a folder per user"). A task registered by an earlier version stays in the root folder
+and keeps working; the next `autostart on` moves it there. `RIGHT_HAND_TASKS=off` refuses every task change. A trigger
+that fires while a long job is still running is refused by Task Scheduler (0x800710E0); tool-watchdog 0.8.0 doesn't
+count that as a failure.
+
+**Just after a wake or logon (0.8.0)**, `run-queue`'s schedule check, if it fails for a passing reason (its record
+held open by antivirus or OneDrive, say), is tried again in the same run after 15 seconds and then every 30, until it
+works or `settle_minutes` (default 5; a top-level setting, usually from the base; 0 turns it off) have passed since
+the wake (background-tools-lib's `Settle`); the log says "settle: held, not notified". A retry queues nothing twice:
+the queue keeps one of each job, and a scheduled job's input is named by when it fell due. The queue task runs
+`run-queue` without a settings file, so it has the default; `settle_minutes` in a file given with `--config` applies
+to that run. Jobs themselves aren't retried this way: a Claude run that failed part-way may already have changed
+files, so a failed job is still a "failed" review item at once.
+
 Install: unzip `claude-headless-<version>-win-x64.zip` from
 [Releases](https://github.com/gareth-jones-zen/claude-headless/releases) to a folder that will stay put, such as
 `%LOCALAPPDATA%\Programs\claude-headless`. The queue commands are background-tools-lib's ClaudeHeadless.

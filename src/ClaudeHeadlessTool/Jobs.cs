@@ -96,7 +96,12 @@ public sealed record ReviewTemplate(string Source, string Type, IReadOnlyList<(s
 /// <summary>config/claude-headless.toml: the job kinds, and the shared [git] and [review] they use.</summary>
 public sealed class JobsConfig
 {
-    public static readonly string[] KnownKeys = ["job", "git", "review", "log_file", "originals", "originals_root", "schedule"];
+    public static readonly string[] KnownKeys = ["job", "git", "review", "log_file", "originals", "originals_root", "schedule", "settle_minutes"];
+
+    /// <summary>settle_minutes (0.8.0, usually from the base): how long after a wake or logon run-queue retries a schedule
+    /// check that failed for a passing reason; 0 turns it off. Used when run-queue is given this file (--config); the
+    /// queue task, registered without one, has the default five minutes.</summary>
+    public int SettleMinutes { get; init; } = Settling.DefaultMinutes;
 
     /// <summary>The queue task's schedule when the settings say nothing (0.5.0): every 15 minutes, at logon, and a minute after
     /// each unlock, so jobs that waited while the laptop slept start at once (GJ, 19 Nov 2026).</summary>
@@ -366,7 +371,20 @@ public sealed class JobsConfig
             Originals = Optional("originals"),
             OriginalsRoot = Optional("originals_root") ?? System.IO.Path.GetDirectoryName(dir) ?? dir,
             Schedule = ReadSchedule(raw, full),
+            SettleMinutes = ReadSettleMinutes(raw, full),
         };
+    }
+
+    private static int ReadSettleMinutes(TomlTable raw, string full)
+    {
+        try
+        {
+            return Settling.MinutesFrom(raw, full);
+        }
+        catch (FormatException error)
+        {
+            throw new UsageException(error.Message);
+        }
     }
 
     /// <summary>The [schedule] table, or the defaults. Strict: an unknown or unsupported key is an error.</summary>
