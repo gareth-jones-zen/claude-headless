@@ -49,6 +49,12 @@ and keeps working; the next `autostart on` moves it there. `RIGHT_HAND_TASKS=off
 that fires while a long job is still running is refused by Task Scheduler (0x800710E0); tool-watchdog 0.8.0 doesn't
 count that as a failure.
 
+**A change Task Scheduler refuses (0.8.2)** is one line, not a stack trace: why, then "Run `autostart on` again in a
+minute." where trying again may help, and exit 1. When the queue task is already another queue runner's (registered
+by meeting-summaries' own `autostart on`, or by another live copy), `autostart on` says "Autostart is already on:
+'claude-headless run-queue' runs the whole queue, from <exe>." and exits 0, since any queue runner works every tool's
+jobs; `autostart off` says whose it is and to turn it off there, and exits 1.
+
 **Just after a wake or logon (0.8.0)**, `run-queue`'s schedule check, if it fails for a passing reason (its record
 held open by antivirus or OneDrive, say), is tried again in the same run after 15 seconds and then every 30, until it
 works or `settle_minutes` (default 5; a top-level setting, usually from the base; 0 turns it off) have passed since

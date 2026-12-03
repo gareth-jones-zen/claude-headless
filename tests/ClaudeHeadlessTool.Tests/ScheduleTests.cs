@@ -21,14 +21,17 @@ public sealed class ScheduleTests : IDisposable
         public TaskSchedule? Registered;
         public string? Description;
         public string Name => "claude-headless run-queue";
+        public TaskChangeException? Refuse;   // what Task Scheduler says to a change, when it refuses one
         public string Enable(string exe, IReadOnlyList<string> args, string? workingDir) => Enable(exe, args, workingDir, TaskSchedule.Watcher);
         public string Enable(string exe, IReadOnlyList<string> args, string? workingDir, TaskSchedule schedule)
         {
+            if (Refuse is not null)
+                throw Refuse;
             Registered = schedule;
             Description = schedule.Fingerprint is { } f ? ScheduleDrift.WithFingerprint("Runs the queue.", f) : "Runs the queue.";
             return $"{exe} {string.Join(' ', args)}";
         }
-        public bool Disable() => Registered is not null;
+        public bool Disable() => Refuse is not null ? throw Refuse : Registered is not null;
         public string State = "Ready";
         public int Starts, Stops;
         public bool Stop()
@@ -38,6 +41,8 @@ public sealed class ScheduleTests : IDisposable
         }
         public bool Start()
         {
+            if (Refuse is not null)
+                throw Refuse;
             Starts++;
             return Registered is not null;
         }
@@ -123,5 +128,41 @@ public sealed class ScheduleTests : IDisposable
         Assert.Equal(0, exit);
         Assert.Contains("is running the queue now", output);
         Assert.Equal((1, 0), (task.Starts, task.Stops));
+    }
+
+    [Fact]
+    public void A_refused_autostart_on_is_one_line_and_exit_1()
+    {
+        task.Refuse = new TaskChangeException("Task Scheduler refused the change: access is denied", retry: true);
+        var (exit, output, err) = Run("--config", Settings(""), "autostart", "on");
+        Assert.Equal(1, exit);
+        Assert.Equal("", output);
+        Assert.Equal("Task Scheduler refused the change: access is denied. Run `autostart on` again in a minute.\n", err.Replace("\r\n", "\n"));
+    }
+
+    [Fact]
+    public void A_refused_restart_is_one_line_and_exit_1()
+    {
+        Run("--config", Settings(""), "autostart", "on");
+        task.Refuse = new TaskChangeException("Task Scheduler is busy", retry: true);
+        var (exit, _, err) = Run("autostart", "restart");
+        Assert.Equal(1, exit);
+        Assert.Equal("Task Scheduler is busy. Run `autostart restart` again in a minute.\n", err.Replace("\r\n", "\n"));
+    }
+
+    [Fact]
+    public void The_queue_task_run_by_another_queue_runner_is_already_on()
+    {
+        const string other = @"C:\Users\x\AppData\Local\Programs\meeting-summaries\meeting-summaries-background.exe";
+        task.Refuse = new TaskOwnedElsewhereException("claude-headless run-queue", @"\right-hand\x\", other,
+            $"The task 'claude-headless run-queue' runs {other}, not this copy.", "run-queue");
+        var (exit, output, err) = Run("--config", Settings(""), "autostart", "on");
+        Assert.Equal(0, exit);
+        Assert.Equal($"Autostart is already on: 'claude-headless run-queue' runs the whole queue, from {other}.\n", output.Replace("\r\n", "\n"));
+        Assert.Equal("", err);
+        (exit, _, err) = Run("autostart", "off");
+        Assert.Equal(1, exit);
+        Assert.Contains("belongs to meeting-summaries", err);
+        Assert.Contains("(`meeting-summaries autostart off`)", err);
     }
 }

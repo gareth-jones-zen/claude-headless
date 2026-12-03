@@ -259,54 +259,63 @@ public static class Cli
             return 2;
         }
         var task = host.Task();
-        switch (action)
+        try
         {
-            case "on":
-                var line = task.Enable(host.BackgroundExe(), ["run-queue"], null, schedule.ToTaskSchedule(TaskKind.Job, TimeSpan.FromHours(4)));
-                host.Out.WriteLine($"Autostart is on: '{task.Name}' {Describe(schedule)}.");
-                host.Out.WriteLine($"  {line}");
-                return 0;
-            case "off":
-                host.Out.WriteLine(task.Disable() ? "Autostart is off." : "Autostart was already off.");
-                return 0;
-            case "restart":
-                // After an upgrade (0.6.0). The queue task runs the queue and ends, so there's nothing long-running to
-                // replace: a run in progress is never stopped (that would kill the job it's running), and carries on
-                // with the version it started with; otherwise the task is started now, with this one.
-                var now = task.Status();
-                if (now is null)
-                {
-                    host.Out.WriteLine("Autostart is off, so there's nothing to restart.");
+            switch (action)
+            {
+                case "on":
+                    var line = task.Enable(host.BackgroundExe(), ["run-queue"], null, schedule.ToTaskSchedule(TaskKind.Job, TimeSpan.FromHours(4)));
+                    host.Out.WriteLine($"Autostart is on: '{task.Name}' {Describe(schedule)}.");
+                    host.Out.WriteLine($"  {line}");
                     return 0;
-                }
-                if (string.Equals(now.GetValueOrDefault("state"), "Running", StringComparison.OrdinalIgnoreCase))
-                {
-                    host.Out.WriteLine($"'{task.Name}' is running the queue now: it carries on as it is, and its next run uses {Version}.");
+                case "off":
+                    host.Out.WriteLine(task.Disable() ? "Autostart is off." : "Autostart was already off.");
                     return 0;
-                }
-                try
-                {
-                    host.Out.WriteLine(task.Start() ? $"Started '{task.Name}' now, with {Version}." : "Autostart is off, so there's nothing to restart.");
-                }
-                catch (InvalidOperationException error)
-                {
-                    host.Err.WriteLine(error.Message);
-                    return 1;
-                }
-                return 0;
-            default:
-                var info = task.Status();
-                if (info is null)
-                {
-                    host.Out.WriteLine("Autostart is off.");
+                case "restart":
+                    // After an upgrade (0.6.0). The queue task runs the queue and ends, so there's nothing long-running to
+                    // replace: a run in progress is never stopped (that would kill the job it's running), and carries on
+                    // with the version it started with; otherwise the task is started now, with this one.
+                    var now = task.Status();
+                    if (now is null)
+                    {
+                        host.Out.WriteLine("Autostart is off, so there's nothing to restart.");
+                        return 0;
+                    }
+                    if (string.Equals(now.GetValueOrDefault("state"), "Running", StringComparison.OrdinalIgnoreCase))
+                    {
+                        host.Out.WriteLine($"'{task.Name}' is running the queue now: it carries on as it is, and its next run uses {Version}.");
+                        return 0;
+                    }
+                    try
+                    {
+                        host.Out.WriteLine(task.Start() ? $"Started '{task.Name}' now, with {Version}." : "Autostart is off, so there's nothing to restart.");
+                    }
+                    catch (InvalidOperationException error) when (error is not TaskChangeException)
+                    {
+                        host.Err.WriteLine(error.Message);
+                        return 1;
+                    }
                     return 0;
-                }
-                host.Out.WriteLine($"Autostart is on ('{task.Name}').");
-                foreach (var key in new[] { "state", "last_run", "last_result", "next_run" })
-                    host.Out.WriteLine($"  {key.Replace('_', ' '),-12} {info.GetValueOrDefault(key, "")}");
-                if (ScheduleDrift.Advice(ScheduleDrift.Check(info, schedule.Fingerprint(TaskKind.Job)), "claude-headless") is { } advice)
-                    host.Out.WriteLine($"  {advice}");
-                return 0;
+                default:
+                    var info = task.Status();
+                    if (info is null)
+                    {
+                        host.Out.WriteLine("Autostart is off.");
+                        return 0;
+                    }
+                    host.Out.WriteLine($"Autostart is on ('{task.Name}').");
+                    foreach (var key in new[] { "state", "last_run", "last_result", "next_run" })
+                        host.Out.WriteLine($"  {key.Replace('_', ' '),-12} {info.GetValueOrDefault(key, "")}");
+                    if (ScheduleDrift.Advice(ScheduleDrift.Check(info, schedule.Fingerprint(TaskKind.Job)), "claude-headless") is { } advice)
+                        host.Out.WriteLine($"  {advice}");
+                    return 0;
+            }
+        }
+        catch (TaskChangeException error)
+        {
+            // A refusal is one line, not a stack trace; the queue task already run by another live copy's queue runner
+            // (meeting-summaries' own autostart, or another copy) is "already on" for `on` (background-tools-lib 0b9b7c0).
+            return HeadlessCli.AutostartRefused(error, action, host.Out, host.Err);
         }
     }
 
