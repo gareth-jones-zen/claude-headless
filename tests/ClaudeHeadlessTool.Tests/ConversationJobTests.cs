@@ -7,7 +7,7 @@ namespace ClaudeHeadlessTool.Tests;
 /// merged without changing its rows, carrying on after a usage limit. A made-up monthly report.</summary>
 public sealed class ConversationJobTests : IDisposable
 {
-    private readonly string dir = Path.Combine(Path.GetTempPath(), "ch-conv-tests-" + Guid.NewGuid().ToString("N"));
+    private readonly string dir = TestTemp.NewFolder("conv-tests");
     private readonly List<(IReadOnlyList<string> Command, string Prompt, string Cwd)> calls = [];
     private readonly List<(IReadOnlyList<string> Argv, string Cwd)> steps = [];
     private readonly List<string> notes = [];
@@ -85,16 +85,7 @@ public sealed class ConversationJobTests : IDisposable
         Directory.CreateDirectory(Path.Combine(dir, "saved-attachments"));
     }
 
-    public void Dispose()
-    {
-        try
-        {
-            Directory.Delete(dir, true);
-        }
-        catch (IOException)
-        {
-        }
-    }
+    public void Dispose() => TestTemp.Delete(dir);
 
     private string Input => Path.Combine(dir, "saved.json");
     private string Work => Path.Combine(dir, "work", "2026-12");

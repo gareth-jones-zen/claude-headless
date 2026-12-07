@@ -7,7 +7,7 @@ namespace ClaudeHeadlessTool.Tests;
 /// as-written copy kept when an output isn't committed.</summary>
 public sealed class SchedulesAndSkipsTests : IDisposable
 {
-    private readonly string dir = Path.Combine(Path.GetTempPath(), "ch-sched-tests-" + Guid.NewGuid().ToString("N"));
+    private readonly string dir = TestTemp.NewFolder("sched-tests");
     private readonly List<string> prompts = [];
     private string reply = "POST:\n- Can you RSVP for the party by Fri 27/11 please\nCHECK:\n- none\n";
     private (int Exit, string Output) step = (0, "");
@@ -62,16 +62,7 @@ public sealed class SchedulesAndSkipsTests : IDisposable
         }.ToJsonString());
     }
 
-    public void Dispose()
-    {
-        try
-        {
-            Directory.Delete(dir, true);
-        }
-        catch (IOException)
-        {
-        }
-    }
+    public void Dispose() => TestTemp.Delete(dir);
 
     private string Config => Path.Combine(dir, "config", "config.toml");
     private string Input => Path.Combine(dir, "saved.json");

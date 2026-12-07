@@ -6,15 +6,12 @@ namespace ClaudeHeadlessTool.Tests;
 /// as aliases, and drift shown by autostart status.</summary>
 public sealed class ScheduleTests : IDisposable
 {
-    private readonly string dir = Path.Combine(Path.GetTempPath(), "ch-schedule-tests-" + Guid.NewGuid().ToString("N"));
+    private readonly string dir = TestTemp.NewFolder("schedule");
     private readonly FakeTask task = new();
 
     public ScheduleTests() => Directory.CreateDirectory(dir);
 
-    public void Dispose()
-    {
-        try { Directory.Delete(dir, true); } catch (IOException) { }
-    }
+    public void Dispose() => TestTemp.Delete(dir);
 
     private sealed class FakeTask : ITask
     {

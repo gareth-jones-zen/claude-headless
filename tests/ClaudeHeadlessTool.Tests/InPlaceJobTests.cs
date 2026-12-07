@@ -11,7 +11,7 @@ namespace ClaudeHeadlessTool.Tests;
 /// folder (a git repository), a fake Claude that edits as the real one would, and fake md-inbox and review-queue.</summary>
 public sealed class InPlaceJobTests : IDisposable
 {
-    private readonly string root = Path.Combine(Path.GetTempPath(), "ch-inplace-tests-" + Guid.NewGuid().ToString("N"));
+    private readonly string root = TestTemp.NewFolder("inplace");
     private readonly string lockName = "ch-" + Guid.NewGuid().ToString("N")[..8];
     private readonly List<(IReadOnlyList<string> Command, string Prompt, string Cwd)> calls = [];
     private readonly List<IReadOnlyList<string>> steps = [];
@@ -102,18 +102,7 @@ public sealed class InPlaceJobTests : IDisposable
         Write("projects/other.md", "# Other\n\nSomeone's work in progress, not the job's.\n");   // uncommitted before the job
     }
 
-    public void Dispose()
-    {
-        try
-        {
-            foreach (var file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
-                File.SetAttributes(file, FileAttributes.Normal);   // git's read-only objects
-            Directory.Delete(root, true);
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-        {
-        }
-    }
+    public void Dispose() => TestTemp.Delete(root);   // clears git's read-only objects
 
     private string Folder => Path.Combine(root, "folder");
     private string Local => Path.Combine(root, "local");

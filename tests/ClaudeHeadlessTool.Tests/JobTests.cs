@@ -6,7 +6,7 @@ namespace ClaudeHeadlessTool.Tests;
 /// <summary>claude-headless job: a temporary settings folder, a fake Claude, a queue of its own.</summary>
 public sealed class JobTests : IDisposable
 {
-    private readonly string dir = Path.Combine(Path.GetTempPath(), "ch-job-tests-" + Guid.NewGuid().ToString("N"));
+    private readonly string dir = TestTemp.NewFolder("job-tests");
     private string reply = "POST:\nFrom 13/11:\n- The new SASE pages are live – go and look\nLEFT OUT:\n- Social stats\n- The awards dinner\nCHECK:\n- none\n";
     private readonly List<string> prompts = [];
 
@@ -48,16 +48,7 @@ public sealed class JobTests : IDisposable
         WriteInput("FW: ExCo Marketing update - 13/11");
     }
 
-    public void Dispose()
-    {
-        try
-        {
-            Directory.Delete(dir, true);
-        }
-        catch (IOException)
-        {
-        }
-    }
+    public void Dispose() => TestTemp.Delete(dir);
 
     private string Input => Path.Combine(dir, "saved.json");
 
