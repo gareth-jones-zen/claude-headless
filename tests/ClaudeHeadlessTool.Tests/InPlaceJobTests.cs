@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text.Json.Nodes;
 using ClaudeHeadless;
 using ReviewQueue;
+using WinBackground;
 
 namespace ClaudeHeadlessTool.Tests;
 
@@ -418,7 +419,11 @@ public sealed class InPlaceJobTests : IDisposable
         {
             Out = output, Err = output, Env = Env, Queue = new JobQueue(Path.Combine(root, "headless")),
             ScheduledExe = () => @"C:\tools\claude-headless-background.exe", BackgroundExe = () => @"C:\tools\claude-headless-background.exe",
-            StartQueue = started.Add,
+            StartQueue = exe =>
+            {
+                started.Add(exe);
+                return new DetachedStart(4120, null, "");
+            },
         };
         var config = Path.Combine(Folder, "config", "claude-headless.toml");
         Assert.Equal(0, Cli.Run(["--config", config, "queue", "finalise-summary", "--input", Input, "--now"], host));
@@ -427,9 +432,80 @@ public sealed class InPlaceJobTests : IDisposable
         Assert.Equal([@"C:\tools\claude-headless-background.exe", "--config", config, "job", "finalise-summary", "--input", Input], job.Argv);
         Assert.Equal(Path.Combine(Folder, "config"), job.Cwd);
         Assert.Equal([@"C:\tools\claude-headless-background.exe"], started);
+        Assert.Contains("Started the queue runner.", output.ToString());
         Assert.Contains("is queued already", output.ToString());
+        Assert.EndsWith("  queue --now: finalise-summary: queue runner started (pid 4120)", RunnerLog().Single());
         Assert.Equal(2, Cli.Run(["--config", config, "queue", "nope", "--input", Input], host));
         Assert.Equal(2, Cli.Run(["--config", config, "queue", "recommend", "--input", Path.Combine(root, "missing.json")], host));
+    }
+
+    private string[] RunnerLog() => File.ReadAllLines(Path.Combine(root, "headless", "runner.log"));
+
+    private (CliHost Host, StringWriter Output, StringWriter Errors) QueueNowHost(Func<string, DetachedStart>? start, string backgroundExe)
+    {
+        FinaliseSetup();
+        var output = new StringWriter { NewLine = "\n" };
+        var errors = new StringWriter { NewLine = "\n" };
+        var queue = new JobQueue(Path.Combine(root, "headless"));
+        var host = start is null
+            ? new CliHost
+            {
+                Out = output, Err = errors, Env = Env, Queue = queue,
+                ScheduledExe = () => @"C:\tools\claude-headless-background.exe", BackgroundExe = () => backgroundExe,
+            }
+            : new CliHost
+            {
+                Out = output, Err = errors, Env = Env, Queue = queue,
+                ScheduledExe = () => @"C:\tools\claude-headless-background.exe", BackgroundExe = () => backgroundExe,
+                StartQueue = start,
+            };
+        return (host, output, errors);
+    }
+
+    [Fact]
+    public void Queue_now_says_and_logs_a_runner_that_exits_at_start_and_the_job_stays_queued()
+    {
+        var (host, output, errors) = QueueNowHost(_ => new DetachedStart(4120, 2, "No settings file: C:\\x.toml\n"), @"C:\tools\claude-headless-background.exe");
+        var config = Path.Combine(Folder, "config", "claude-headless.toml");
+        Assert.Equal(0, Cli.Run(["--config", config, "queue", "finalise-summary", "--input", Input, "--now"], host));
+        Assert.Single(new JobQueue(Path.Combine(root, "headless")).Pending());
+        Assert.DoesNotContain("Started the queue runner", output.ToString());
+        const string Said = @"the queue runner exited 2 at start: No settings file: C:\x.toml; the job waits for the next run-queue (up to 15 min)";
+        Assert.Equal("The" + Said[3..] + ".\n", errors.ToString());
+        Assert.EndsWith("  queue --now: finalise-summary: " + Said, RunnerLog().Single());
+    }
+
+    [Fact]
+    public void Queue_now_says_and_logs_a_runner_that_cant_be_started()
+    {
+        var (host, output, errors) = QueueNowHost(_ => throw new System.ComponentModel.Win32Exception(2), @"C:\tools\claude-headless-background.exe");
+        var config = Path.Combine(Folder, "config", "claude-headless.toml");
+        Assert.Equal(0, Cli.Run(["--config", config, "queue", "finalise-summary", "--input", Input, "--now"], host));
+        Assert.Single(new JobQueue(Path.Combine(root, "headless")).Pending());
+        Assert.DoesNotContain("Started the queue runner", output.ToString());
+        const string Said = @"couldn't start the queue runner ([WinError 2] The system cannot find the file specified): C:\tools\claude-headless-background.exe; the job waits for the next run-queue (up to 15 min)";
+        Assert.Equal("C" + Said[1..] + ".\n", errors.ToString());
+        Assert.EndsWith("  queue --now: finalise-summary: " + Said, RunnerLog().Single());
+    }
+
+    [Fact]
+    public void Queue_now_starts_the_runner_detached_by_default_with_run_queue()
+    {
+        // The default StartQueue, for real: where.exe given "run-queue" (the runner's only argument) finds nothing and
+        // exits 1 at once, saying so on its error output, which Shell.StartDetached hands back for the log.
+        var (host, _, errors) = QueueNowHost(null, Shell.SystemProgram("where.exe"));
+        var config = Path.Combine(Folder, "config", "claude-headless.toml");
+        Assert.Equal(0, Cli.Run(["--config", config, "queue", "finalise-summary", "--input", Input, "--now"], host));
+        Assert.Matches(@"^The queue runner exited 1 at start: \S.*; the job waits for the next run-queue \(up to 15 min\)\.\n$", errors.ToString());
+        Assert.Contains("  queue --now: finalise-summary: the queue runner exited 1 at start: ", Assert.Single(RunnerLog()));
+
+        // and one that isn't there can't be started: said, not thrown
+        var gone = Path.Combine(root, "no-such-runner.exe");
+        var (missing, _, missingErrors) = QueueNowHost(null, gone);
+        Assert.Equal(0, Cli.Run(["--config", config, "queue", "finalise-summary", "--input", Input, "--now"], missing));
+        Assert.Equal($"Couldn't start the queue runner ([WinError 2] The system cannot find the file specified): {gone}; the job waits for the next run-queue (up to 15 min).\n",
+            missingErrors.ToString());
+        Assert.Single(new JobQueue(Path.Combine(root, "headless")).Pending());
     }
 
     [Theory]

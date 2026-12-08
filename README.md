@@ -260,6 +260,15 @@ file** (each with its input and what it writes): `finalise-summary.toml` and `re
   the windowless exe, without waiting for it: for a program (a local web page, say) that hands work over. `--now`
   starts the runner at once instead of at the queue task's next run (a runner already going takes the job next; at a
   usage limit, it waits). The same job twice is queued once.
+- **`--now` returns in about 2 seconds (0.8.3)**, whatever the job: the runner is started with background-tools-lib's
+  `Shell.StartDetached`, windowless and inheriting none of this process's handles, so a program that runs `queue ...
+  --now` and reads its output to the end (Right Hand does) isn't held until the job is done. Until 0.8.3 the runner
+  inherited the caller's output pipes, and such a caller waited for the whole Claude job (or gave up at its own time
+  limit). The runner still runs with no settings file (it runs the whole queue). How it started goes in the queue's
+  `runner.log` (`queue --now: finalise-summary: queue runner started (pid 4120)`; `... and finished at once` when
+  another runner has the queue). A runner that exits non-zero in its first 2 seconds, or can't be started, is logged
+  there and said on the error output, such as `The queue runner exited 2 at start: <what it said>; the job waits for
+  the next run-queue (up to 15 min).` The command still exits 0, because the job is queued and the queue task picks it up.
 
 ```toml
 [[job]]

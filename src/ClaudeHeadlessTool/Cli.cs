@@ -46,14 +46,15 @@ public sealed class CliHost
     /// <summary>The windowless program the queue task runs.</summary>
     public Func<string> BackgroundExe { get; init; } = () => Path.Combine(AppContext.BaseDirectory, "claude-headless-background.exe");
 
-    /// <summary>queue --now (0.6.0): start the queue runner (the windowless exe's run-queue) without waiting for it. If
-    /// another runner holds the queue, the new one ends at once and the running one takes the job next.</summary>
-    public Action<string> StartQueue { get; init; } = exe =>
-    {
-        var info = new System.Diagnostics.ProcessStartInfo(exe) { UseShellExecute = false, CreateNoWindow = true };
-        info.ArgumentList.Add("run-queue");
-        System.Diagnostics.Process.Start(info)?.Dispose();
-    };
+    /// <summary>queue --now (0.6.0): start the queue runner (the windowless exe's run-queue, with no settings file: it
+    /// runs the whole queue) and return in about 2 seconds, through background-tools-lib's Shell.StartDetached
+    /// (windowless, none of this process's handles, a 2-second watch for an early exit). If another runner holds the
+    /// queue, the new one ends at once and the running one takes the job next. Throws Win32Exception if it can't be
+    /// started. Tests give a fake.
+    /// <para>0.8.3: until then the runner was started with Process.Start, so it inherited this process's output pipes,
+    /// and a caller that reads them to the end (Right Hand runs `queue ... --now` so) waited for the whole Claude job, or
+    /// for its own time limit.</para></summary>
+    public Func<string, DetachedStart> StartQueue { get; init; } = exe => Shell.StartDetached(exe, ["run-queue"]);
 
     /// <summary>Where run-queue's schedule check learns of the last wake or logon (0.8.0): the machine's own unless a test
     /// gives one.</summary>
@@ -378,13 +379,10 @@ public static class Cli
                 throw new UsageException($"No input at {full}.");
             var added = host.Queue.Add([host.ScheduledExe(), "--config", settings.Path, "job", kind, "--input", full], settings.Dir);
             host.Out.WriteLine(added ? $"Queued {kind} for {full}." : $"{kind} for {full} is queued already.");
-            if (now)
-            {
-                host.StartQueue(host.BackgroundExe());
+            if (now && StartRunner(host, kind))
                 host.Out.WriteLine(host.Queue.LimitUntil() is { } until
                     ? $"The usage limit is in force until {until.ToLocalTime():HH:mm}: it runs after that."
                     : "Started the queue runner.");
-            }
             return 0;
         }
         catch (UsageException error)
@@ -392,6 +390,34 @@ public static class Cli
             host.Err.WriteLine(error.Message);
             return 2;
         }
+    }
+
+    /// <summary>queue --now's runner (0.8.3): started detached, and how it went written to the queue's log (runner.log,
+    /// where the runner itself logs: one that fails at start may have none open yet). A runner that exits non-zero in
+    /// its first 2 seconds, or can't be started, is also said on the error output; either way the job stays queued for
+    /// the queue task's next run, and the command still exits 0 (the job was queued). False if it didn't start.</summary>
+    private static bool StartRunner(CliHost host, string kind)
+    {
+        var log = Logger.Create(host.Queue.LogFile);
+        const string Waits = "the job waits for the next run-queue (up to 15 min)";
+        string? problem;
+        try
+        {
+            var started = host.StartQueue(host.BackgroundExe());
+            if (!started.FailedAtStart)
+            {
+                log($"queue --now: {kind}: queue runner {started.Describe()}");
+                return true;
+            }
+            problem = $"the queue runner {started.Describe()}; {Waits}";
+        }
+        catch (System.ComponentModel.Win32Exception error)
+        {
+            problem = $"couldn't start the queue runner ({Shell.WinErrorText(error)}): {host.BackgroundExe()}; {Waits}";
+        }
+        log($"queue --now: {kind}: {problem}");
+        host.Err.WriteLine(char.ToUpperInvariant(problem[0]) + problem[1..] + ".");
+        return false;
     }
 
     private static int Bad(CliHost host, string message)
