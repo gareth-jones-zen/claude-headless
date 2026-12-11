@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using BackgroundTools.Frontmatter;
+using BackgroundTools.Outbound;
 using PyCompat;
 using RepoCommit;
 using Tomlyn;
@@ -93,6 +94,17 @@ public sealed class JobKind
     /// <summary>The text the first turn starts with (0.9.0): Prompts.DefaultPreamble unless the job's own `preamble`,
     /// or the top-level one, says otherwise. Null: none.</summary>
     public string? Preamble { get; init; } = Prompts.DefaultPreamble;
+
+    /// <summary>pause = true (0.13.0): a job whose run acts outward (its each- and after-steps draft or tell someone) is
+    /// held while right-hand's pause is on for claude-headless (pause_file): a run by the queue or a schedule is held and
+    /// raised as pause/held; one run by hand goes under a soft pause and is refused (exit 2) under a hard one. Checked
+    /// before anything is prepared, and again before the reply is applied. Other jobs carry on while paused.</summary>
+    public bool Pause { get; init; }
+
+    /// <summary>need_to_know (0.13.0): the outbound guard's need-to-know block (each term, how transcripts mis-hear it, and
+    /// its alias) put in the first turn's prompt, after its rules and before its first data block, with the line for this
+    /// use (summary, shareable or prep). Null: no block.</summary>
+    public PromptUse? NeedToKnow { get; init; }
 }
 
 /// <summary>A queue item to add: source, type, and fields, each a template. OnlyIf (0.6.0): the item is added only
@@ -103,7 +115,11 @@ public sealed record ReviewTemplate(string Source, string Type, IReadOnlyList<(s
 public sealed class JobsConfig
 {
     public static readonly string[] KnownKeys = ["job", "git", "review", "log_file", "originals", "originals_root", "schedule", "settle_minutes", "preamble",
-        "tenant", "login_hint", "msal_cache", "graph_scope"];
+        "tenant", "login_hint", "msal_cache", "graph_scope", Pause.SettingName];
+
+    /// <summary>pause_file (0.13.0, usually from the base, beside journal_file): right-hand's pause state, read before a
+    /// job with pause = true runs. Null: never paused.</summary>
+    public string? PauseFile { get; init; }
 
     /// <summary>The permission the `pdf` prepare step asks for (0.10.0): Files.ReadWrite.All by default, which reaches the
     /// signed-in person's OneDrive (as sharepoint-files' default does); Files.ReadWrite is enough for the step alone.</summary>
@@ -241,7 +257,7 @@ public sealed class JobsConfig
                 string[] keys = ["name", "prompt", "context", "values", "date", "output", "work", "claude", "timeout_minutes", "sections",
                     "body", "must_match", "empty_items", "replace", "frontmatter", "marker", "commit", "commit_body", "review", "failed", "delete_input",
                     "turn", "extract", "prepare", "fresh_work", "body_template", "table", "commit_also", "notify", "skip", "skipped", "schedule",
-                    "each", "commit_changed", "preamble", "after"];
+                    "each", "commit_changed", "preamble", "after", "pause", "need_to_know"];
                 foreach (var key in t.Keys)
                     if (!keys.Contains(key))
                         throw Bad(where, $"has an unknown setting '{key}'");
@@ -348,6 +364,13 @@ public sealed class JobsConfig
                 (string, string)? notify = null;
                 if (t.TryGetValue("notify", out var no))
                     notify = no is TomlTable nt ? (Text(nt, "title", where), Text(nt, "text", where)) : throw Bad(where, "notify should be a table: title, text");
+                PromptUse? needToKnow = !t.TryGetValue("need_to_know", out var ntk) ? null : ntk switch
+                {
+                    "summary" => PromptUse.Summary,
+                    "shareable" => PromptUse.Shareable,
+                    "prep" => PromptUse.Prep,
+                    _ => throw Bad(where, "need_to_know should be summary (the owner's own record), shareable (a version for others) or prep"),
+                };
                 kinds[name] = new JobKind
                 {
                     Name = name,
@@ -388,6 +411,8 @@ public sealed class JobsConfig
                     Preamble = t.TryGetValue("preamble", out var jp)
                         ? Preamble(jp, () => Bad(where, "preamble should be true (the default), false (none) or text (instead of the default)"))
                         : preamble,
+                    Pause = t.TryGetValue("pause", out var pz) && (pz is bool pb ? pb : throw Bad(where, "pause should be true or false")),
+                    NeedToKnow = needToKnow,
                 };
             }
         }
@@ -422,6 +447,7 @@ public sealed class JobsConfig
             Schedule = ReadSchedule(raw, full),
             SettleMinutes = ReadSettleMinutes(raw, full),
             Preamble = preamble,
+            PauseFile = Optional(Pause.SettingName),
             Tenant = raw.TryGetValue("tenant", out var tenant) && tenant is string { Length: > 0 } tenantText ? tenantText : null,
             LoginHint = raw.TryGetValue("login_hint", out var lh) && lh is string { Length: > 0 } lhs ? lhs : null,
             MsalCache = Optional("msal_cache"),

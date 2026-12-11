@@ -70,6 +70,10 @@ public sealed class CliHost
 
     /// <summary>The wait between a held schedule check's tries; Task.Delay unless a test records it.</summary>
     public Func<TimeSpan, CancellationToken, Task>? Delay { get; init; }
+
+    /// <summary>Who runs a job when `job` isn't given --by (0.13.0): a person at claude-headless.exe (hand), or the queue
+    /// and the schedules through the windowless exe (auto). A soft pause holds only auto.</summary>
+    public Actor By { get; init; } = Actor.Hand;
 }
 
 /// <summary>claude-headless: the seat's queue of Claude Code jobs (status, run-queue, autostart: background-tools-lib's
@@ -77,7 +81,7 @@ public sealed class CliHost
 public static class Cli
 {
     public const string Usage =
-        "usage: claude-headless [-h] [--version] [--config CONFIG] {status,run-queue,autostart,schedule,job,queue,sign-in} ...\n\n" +
+        "usage: claude-headless [-h] [--version] [--config CONFIG] {status,run-queue,autostart,schedule,job,queue,sign-in,capabilities} ...\n\n" +
         "claude-headless: the seat's queue of Claude Code jobs waiting out a usage limit, and jobs defined in settings.\n\n" +
         "    claude-headless status          the limit, if one is in force, and what's queued\n" +
         "    claude-headless run-queue       queue any scheduled jobs that are due, then run queued jobs one at a time,\n" +
@@ -95,12 +99,15 @@ public static class Cli
         "        --force                     run it even if its output is there already\n" +
         "        --prepare-only              run the extracts and prepare steps, say what's in the work folder, and\n" +
         "                                    stop: no Claude, no output, no item, the input kept\n" +
+        "        --by auto|hand              who's running it, for a job with pause = true (default: hand from this\n" +
+        "                                    exe, auto from the windowless one the queue runs)\n" +
         "    claude-headless --config FILE queue KIND --input FILE\n" +
         "                                    put a job from the settings on the queue, for the queue runner\n" +
         "        --now                       and start the runner now, rather than at the queue task's next run\n" +
         "    claude-headless --config FILE sign-in\n" +
         "                                    sign in to Microsoft 365 for the pdf prepare step (graph_scope), a browser\n" +
-        "                                    if needed; the other tools' sign-in is shared\n";
+        "                                    if needed; the other tools' sign-in is shared\n" +
+        "    claude-headless capabilities    what this version honours, for right-hand pause status (pause)\n";
 
     /// <summary>Kept beside the work folder (not in it: Claude reads there) between a usage limit and the rerun: the
     /// input, and each finished turn's session and reply, so the rerun carries on from the turn that was cut off.</summary>
@@ -137,6 +144,13 @@ public static class Cli
             return QueueJob(args.Skip(1).ToList(), config, host);
         if (args.Count > 0 && args[0] == "sign-in")
             return SignIn(args.Skip(1).ToList(), config, host);
+        if (args.Count > 0 && args[0] == "capabilities")
+        {
+            if (args.Count > 1)
+                return Bad(host, $"unrecognized arguments: {string.Join(" ", args.Skip(1))}");
+            host.Out.WriteLine(string.Join(" ", Gates.Capabilities));
+            return 0;
+        }
         if (args.Count == 1 && args[0] == "run-queue")
         {
             // The scheduled jobs that are due go on the queue first, so this run starts them. Just after a wake or logon a
@@ -177,10 +191,13 @@ public static class Cli
 
         string? kind = null, input = null, outFile = null;
         bool force = false, prepareOnly = false;
+        var by = host.By;
         for (var i = 1; i < args.Count; i++)
         {
             if (args[i] == "--input" && i + 1 < args.Count)
                 input = args[++i];
+            else if (args[i] == "--by" && i + 1 < args.Count && args[i + 1] is "auto" or "hand")
+                by = ActorText.Parse(args[++i]);
             else if (args[i] == "--out" && i + 1 < args.Count)
                 outFile = args[++i];
             else if (args[i] == "--force")
@@ -199,7 +216,7 @@ public static class Cli
             var settings = JobsConfig.Load(config, host.Env);
             if (!settings.Kinds.TryGetValue(kind, out var job))
                 throw new UsageException($"No job called '{kind}' in {settings.Path} (there are: {string.Join(", ", settings.Kinds.Keys)}).");
-            return RunJob(settings, job, Path.GetFullPath(input), outFile is null ? null : Path.GetFullPath(outFile), host, force, prepareOnly);
+            return RunJob(settings, job, Path.GetFullPath(input), outFile is null ? null : Path.GetFullPath(outFile), host, force, prepareOnly, by);
         }
         catch (UsageException error)
         {
@@ -439,7 +456,7 @@ public static class Cli
 
     private static int Bad(CliHost host, string message)
     {
-        host.Err.WriteLine("usage: claude-headless [-h] [--version] [--config CONFIG] {status,run-queue,autostart,schedule,job,queue} ...");
+        host.Err.WriteLine("usage: claude-headless [-h] [--version] [--config CONFIG] {status,run-queue,autostart,schedule,job,queue,sign-in,capabilities} ...");
         host.Err.WriteLine($"claude-headless: error: {message}");
         return 2;
     }
@@ -517,9 +534,17 @@ public static class Cli
     /// on the queue for after the reset, carrying on from the turn it reached. A reply that isn't the shape the settings
     /// ask for, a step or Claude failing: a "failed" review item (if the settings give one) and exit 1, the input kept.</summary>
     internal static int RunJob(JobsConfig settings, JobKind job, string inputPath, string? outFile, CliHost host, bool force = false,
-        bool prepareOnly = false)
+        bool prepareOnly = false, Actor? actor = null)
     {
-        var log = Logger.Create(settings.LogFile, host.Out, stampEcho: false);
+        var by = actor ?? host.By;
+        // The outbound guard's need-to-know terms (0.13.0), when its tiers are here: every line logged or printed, and
+        // every review item and notification, has each term as its alias, whatever Claude's reply or a step said.
+        var (guard, guardProblem) = Gates.LoadGuard(settings.Dir);
+        var plainLog = Logger.Create(settings.LogFile, host.Out, stampEcho: false);
+        Action<string> log = guard is null ? plainLog : line => plainLog(guard.Redact(line));
+        string Safe(string text) => guard?.Redact(text) ?? text;
+        if (guardProblem is not null)
+            log($"job {job.Name}: outbound guard: {guardProblem}" + (job.NeedToKnow is null ? " (this run's lines aren't redacted)" : ""));
         var input = JsonNode.Parse(File.ReadAllText(inputPath, Encoding.UTF8)) as JsonObject
                     ?? throw new UsageException($"{inputPath} isn't a JSON object.");
         var date = Jobs.DateOf(job.Date, input);
@@ -552,11 +577,49 @@ public static class Cli
             return 0;
         }
 
+        // pause = true (0.13.0): held while paused, before anything is prepared; asked again before the reply is applied.
+        var door = job.Pause ? Gates.PauseDoor(settings, log) : null;
+        int? Held(bool started, string? snapshotFile)
+        {
+            var pass = door!.Check(by, what: $"{job.Name} run");
+            if (pass.Go)
+            {
+                if (!started)
+                    pass.Say(host.Out);   // a soft pause, run by hand: it goes, and says so
+                return null;
+            }
+            if (by == Actor.Hand)
+                return pass.Refuse(host.Err);   // exit 2: nothing done, the input kept
+            // Unattended: the door has logged it and counted it in pause/held. Not replayed: a scheduled run's input goes
+            // (its schedule makes the next one); any other input is kept, to be run by hand once the pause is over.
+            if (outFile is null && input["schedule"] is not null)
+            {
+                Finish(job, inputPath, work: Path1(job.Work), snapshotFile);
+                log($"job {job.Name}: held while paused{(started ? ", its reply not applied" : "")}; not replayed: its schedule runs it next time");
+            }
+            else
+                log($"job {job.Name}: held while paused{(started ? ", its reply not applied" : "")}; the input is kept: claude-headless --config {settings.Path} job {job.Name} --input {inputPath}");
+            return 0;
+        }
+        if (door is not null && Held(false, null) is { } heldAtStart)
+            return heldAtStart;
+
         var work = Path1(job.Work);
         values["work"] = work;
         string reply;
         List<string>? body = null;
         Dictionary<string, List<string>>? replySections = null;
+
+        // need_to_know (0.13.0): the block is the guard's, so a guard that won't read stops the job before it's prepared.
+        var needToKnowBlock = "";
+        if (job.NeedToKnow is { } use)
+        {
+            if (guardProblem is not null)
+                return Failed(settings, job, Value, values, $"need_to_know: the outbound guard can't read its settings, so the job isn't run without its terms ({guardProblem})", log, host, Safe);
+            if (guard is null)
+                log($"job {job.Name}: need_to_know: no outbound guard settings beside {Path.GetFileName(settings.Path)}, so no need-to-know block");
+            needToKnowBlock = guard?.PromptBlock(use) ?? "";
+        }
 
         // A job that edits in place (commit_changed): what git already sees as changed, before the job touches anything,
         // so only what the job changed is committed. Kept until the job finishes, so a rerun after a usage limit (which
@@ -614,7 +677,7 @@ public static class Cli
                 // A prompt file in its tiers (0.9.0): the base with the later tiers spliced in; the first turn after the preamble.
                 var template = turn.PromptFile is not null ? Prompts.Template(turn.PromptFile) : turn.Text!;
                 if (n == 0)
-                    template = Prompts.WithPreamble(job.Preamble, template);
+                    template = Prompts.WithPreamble(job.Preamble, Gates.WithNeedToKnow(template, needToKnowBlock));
                 var prompt = Jobs.Fill(template, Value)!;
                 foreach (var (from, to) in turn.Replace)
                     prompt = prompt.Replace(from, Jobs.Fill(to, Value), StringComparison.Ordinal);
@@ -651,7 +714,7 @@ public static class Cli
                 log($"job {job.Name}: skipped: {string.Join("; ", (List<string>)values[skipName]!)}");
                 if (outFile is not null)
                     return 0;
-                AddItem(settings, job.Skipped, Value);
+                AddItem(settings, job.Skipped, Value, Safe);
                 Finish(job, inputPath, work, snapshot);
                 return 0;
             }
@@ -686,11 +749,14 @@ public static class Cli
             if (prepareOnly)
             {
                 log($"job {job.Name}: prepare failed: {error.Message}");
-                host.Err.WriteLine($"couldn't prepare the job: {error.Message}");
+                host.Err.WriteLine(Safe($"couldn't prepare the job: {error.Message}"));
                 return 1;
             }
-            return Failed(settings, job, Value, values, error.Message, log, host);
+            return Failed(settings, job, Value, values, error.Message, log, host, Safe);
         }
+        // Paused while Claude was working: nothing of the reply is applied, written or committed.
+        if (door is not null && Held(true, snapshot) is { } heldAfterClaude)
+            return heldAfterClaude;
         foreach (var (from, to) in job.Replace)
             body = body.Select(l => l.Replace(from, to, StringComparison.Ordinal)).ToList();
 
@@ -764,7 +830,7 @@ public static class Cli
                 log($"job {job.Name}: frontmatter line '{key}' quoted");
             if (header.Left.Count > 0)
                 return Failed(settings, job, Value, values, "the frontmatter doesn't read: " + string.Join("; ", header.Left.Select(p =>
-                    $"line '{p.Key ?? p.Text}': {p.What}")), log, host);
+                    $"line '{p.Key ?? p.Text}': {p.What}")), log, host, Safe);
             lines.Add("---");
             lines.AddRange(header.Lines);
             lines.Add("---");
@@ -822,11 +888,11 @@ public static class Cli
         // The after-steps (0.12.0): with the output written and committed. One that fails raises the failed item once
         // the rest is done; the output stays as written, and the input goes (a rerun would find the output there).
         var afterFailed = job.After.Count > 0 ? RunAfter(job, settings, target, Shown(target), Value, host, log) : null;
-        AddItem(settings, job.Review, Value);
+        AddItem(settings, job.Review, Value, Safe);
         if (job.Notify is { } notify)
-            host.Notify(Jobs.Fill(notify.Title, Value, single: true)!, [Jobs.Fill(notify.Text, Value)!]);
+            host.Notify(Safe(Jobs.Fill(notify.Title, Value, single: true)!), [Safe(Jobs.Fill(notify.Text, Value)!)]);
         Finish(job, inputPath, work, snapshot);
-        return afterFailed is null ? 0 : Failed(settings, job, Value, values, afterFailed, log, host);
+        return afterFailed is null ? 0 : Failed(settings, job, Value, values, afterFailed, log, host, Safe);
     }
 
     /// <summary>The [[job.after]] steps (0.12.0), in order, each run in the settings' folder with the job's placeholders
@@ -871,14 +937,15 @@ public static class Cli
         return null;
     }
 
-    /// <summary>A review item from its template, unless its only_if comes out empty (0.6.0).</summary>
-    private static void AddItem(JobsConfig settings, ReviewTemplate? review, Func<string, object?> value)
+    /// <summary>A review item from its template, unless its only_if comes out empty (0.6.0); each field through the
+    /// outbound guard's redaction (0.13.0: a need-to-know term becomes its alias), as items are shown on screen.</summary>
+    private static void AddItem(JobsConfig settings, ReviewTemplate? review, Func<string, object?> value, Func<string, string> safe)
     {
         if (review is null || settings.ReviewFile is not { } file)
             return;
         if (review.OnlyIf is { } onlyIf && (Jobs.Fill(onlyIf, value, single: true) ?? "").Trim().Length == 0)
             return;
-        new QueueFile(file, settings.ReviewLock).Add(review.Source, review.Type, Fields(review, value));
+        new QueueFile(file, settings.ReviewLock).Add(review.Source, review.Type, Fields(review, value, safe));
     }
 
     /// <summary>One [[job.each]] (0.6.0): each line of its reply section a JSON object (a line of a JSON list, or a list
@@ -1038,22 +1105,25 @@ public static class Cli
         File.WriteAllText(path, new JsonObject { ["input"] = input, ["turns"] = turns }.ToJsonString(), new UTF8Encoding(false));
     }
 
+    /// <summary>A failed job: why (redacted: a ClaudeRunException quotes Claude's output, a must_match failure the
+    /// reply) logged, said, and in the failed item. Exit 1.</summary>
     private static int Failed(JobsConfig settings, JobKind job, Func<string, object?> value, Dictionary<string, object?> values, string why,
-        Action<string> log, CliHost host)
+        Action<string> log, CliHost host, Func<string, string> safe)
     {
+        why = safe(why);
         values["error"] = why;
         log($"job {job.Name}: failed: {why}");
         host.Err.WriteLine($"couldn't run the job: {why}");
-        AddItem(settings, job.Failed, value);
+        AddItem(settings, job.Failed, value, safe);
         return 1;
     }
 
-    private static JsonObject Fields(ReviewTemplate review, Func<string, object?> value)
+    private static JsonObject Fields(ReviewTemplate review, Func<string, object?> value, Func<string, string> safe)
     {
         var fields = new JsonObject();
         foreach (var (key, template) in review.Fields)
             if (Jobs.Fill(template, value, single: !template.Contains('\n')) is { } filled)   // a "?" field with nothing in it is left out
-                fields[key] = filled;
+                fields[key] = safe(filled);
         return fields;
     }
 }

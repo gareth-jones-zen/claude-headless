@@ -18,11 +18,12 @@ claude-headless --config FILE autostart on
                                   in progress is left to finish, never stopped)
 claude-headless --config FILE schedule on|off|status
                                   whether run-queue starts this settings file's scheduled jobs
-claude-headless --config FILE job KIND --input FILE [--out FILE] [--force] [--prepare-only]
+claude-headless --config FILE job KIND --input FILE [--out FILE] [--force] [--prepare-only] [--by auto|hand]
 claude-headless --config FILE queue KIND --input FILE [--now]
                                   put a job on the queue for the runner (0.6.0); --now starts the runner
 claude-headless --config FILE sign-in
                                   sign in to Microsoft 365 for the pdf prepare step (0.10.0)
+claude-headless capabilities      what this version honours, one line: "pause" (0.13.0)
 ```
 
 ### [schedule]: when the queue task runs
@@ -543,6 +544,59 @@ input = { slot = "1330" }
 
 A laptop asleep through both slots gets each queued once on waking (its own input, named by when it fell due); a
 pack step that knows a slot is stale can say so with its nothing-to-do exit.
+
+### Pause and the need-to-know terms (0.13.0)
+
+claude-headless sends nothing itself: a job drafts and files in the folder, and anything that reaches someone goes
+through its each- and after-steps' own tools, which run right-hand's write door. So **most jobs carry on while
+right-hand is paused**, and the outbound guard is read only for its need-to-know terms. Both come from
+background-tools-lib (`Pause`, `WriteDoor`, `Outbound`).
+
+**`pause = true` on a job** holds it while a pause is in force over `claude-headless` (`right-hand pause`, or
+`right-hand pause --tool claude-headless`). It's for a job whose run acts outward, such as a check-in that drafts
+replies and raises notifications:
+
+- **The pause file** is the top-level `pause_file` (usually from the base config, beside `journal_file`). Not set:
+  never paused. A file that's there but won't read holds every run, by hand too.
+- **Asked twice per run**: before anything is prepared (no prepare steps, no Claude), and again once Claude has
+  replied, before the each-steps, the output, the commit and the after-steps. A pause taken while Claude works means
+  nothing of the reply is applied.
+- **Unattended** (the queue runner and schedules, through `claude-headless-background.exe`): held, logged, and counted
+  in one `pause/held` review item for the tool ("claude-headless: 3 check-in runs held while paused"), exit 0. **Not
+  replayed:** a scheduled run's input is deleted (its schedule makes the next one); any other input is kept, and the
+  log gives the command to run it by hand once the pause is over.
+- **By hand** (`claude-headless.exe job ...`): a soft pause lets it go, saying so ("... this goes because you ran it
+  by hand"); a hard pause refuses it with **exit 2, nothing done**, the input kept and no item raised (you're there).
+  `--by auto` makes a console run count as unattended, `--by hand` the reverse.
+- Jobs without `pause = true` never read the pause file.
+
+**`need_to_know` on a job** gives Claude the owner's need-to-know terms: the guard's block (each term, how transcripts
+mis-hear it, its alias, and one line for the use), put in the first turn's prompt after its rules (and any tiers
+spliced into it) and before its first data block, else at the end. The value is the use: `summary` (the owner's own
+record: the term may be written, the `data-sensitivity:` line names the alias), `shareable` (a version for others:
+never the words, left-out bullets by alias) or `prep`. The terms come from the guard's tiers beside the settings file
+(`outbound-guard-kit.toml`, any organisation's `outbound-guard-<word>.toml`, the owner's `outbound-guard.toml`);
+patterns are never given to Claude. No tiers there at all: no block, and the log says so. **Tiers that won't read stop a
+`need_to_know` job before it's prepared** (the `failed` item, exit 1, naming the file, never what's in it); a job
+without `need_to_know` runs on, unredacted, with the problem logged.
+
+**Nothing printed carries a term.** Whenever the guard's tiers read, every line claude-headless logs or prints, every
+field of the review items it adds (`review`, `failed`, `skipped`) and the notification has each term, heard form or
+pattern as `[alias]`: a reply quoted in an error, a section's items in an item's title, a step's output. The output
+file, the commit and the each- and after-steps' arguments are the work itself and keep the words.
+
+```toml
+pause_file = "%EA_LOCAL%/pause.json"    # usually from base-config.toml
+
+[[job]]
+name = "check-in"
+pause = true                            # held while right-hand is paused
+need_to_know = "shareable"              # the guard's terms in the prompt: summary, shareable or prep
+# ...
+```
+
+`claude-headless capabilities` prints `pause`, for `right-hand pause status` (not `outbound-guard`: no text is sent
+from here).
 
 ## The Python package
 

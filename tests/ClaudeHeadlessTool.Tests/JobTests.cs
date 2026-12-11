@@ -54,7 +54,7 @@ public sealed class JobTests : IDisposable
 
     private void WriteInput(string subject) => File.WriteAllText(Input, new JsonObject
     {
-        ["from"] = "john.lyons@example.com", ["subject"] = $"  {subject} ", ["received"] = "2026-11-14T08:05:00Z",
+        ["from"] = "sam.rivers@example.com", ["subject"] = $"  {subject} ", ["received"] = "2026-11-14T08:05:00Z",
         ["body"] = "This week: SASE pages live. {curly} text.", ["key"] = "<1@example.com>",
     }.ToJsonString());
 
@@ -87,7 +87,7 @@ public sealed class JobTests : IDisposable
         Assert.Contains("job marketing: frontmatter line 'source' quoted", output);   // "FW: " in the subject
         Assert.Equal(
             "---\n" +
-            "source: 'john.lyons@example.com \"FW: ExCo Marketing update - 13/11\", received 14 Nov 2026'\n" +
+            "source: 'sam.rivers@example.com \"FW: ExCo Marketing update - 13/11\", received 14 Nov 2026'\n" +
             "chat: Marketing chat\n" +
             "status: draft\n" +
             "left-out: Social stats; The awards dinner\n" +
@@ -130,7 +130,7 @@ public sealed class JobTests : IDisposable
         var text = File.ReadAllText(Path.Combine(dir, "out", "2026-11-13.md"));
         Assert.Empty(BackgroundTools.Frontmatter.Frontmatter.Check(text));
         var header = BackgroundTools.Frontmatter.Frontmatter.Read(text);
-        Assert.Equal("john.lyons@example.com \"RE: FW: 'Marketing' #4 - 13/11\", received 14 Nov 2026", header.Get("source"));
+        Assert.Equal("sam.rivers@example.com \"RE: FW: 'Marketing' #4 - 13/11\", received 14 Nov 2026", header.Get("source"));
         Assert.Equal("[Draft] notes - see #3", header.Get("left-out"));
         Assert.Equal("Is it Thursday: the email says so?", header.Get("check"));
         Assert.Contains("status: draft\n", text);   // a line that reads already is left as it was
