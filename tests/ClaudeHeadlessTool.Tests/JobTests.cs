@@ -96,7 +96,8 @@ public sealed class JobTests : IDisposable
             "From 13/11:\n" +
             "- The new SASE pages are live - go and look\n",   // the dash is his hyphen; an empty CHECK leaves its line out
             File.ReadAllText(Path.Combine(dir, "out", "2026-11-13.md")));
-        Assert.Equal("Rules: Pick what the team needs {not a placeholder}.\nWhat: the ExCo Marketing update\nReceived: Sat 14 Nov 2026\n" +
+        Assert.Equal(Prompts.DefaultPreamble + "\n\n" +   // the shared preamble first, by default
+                     "Rules: Pick what the team needs {not a placeholder}.\nWhat: the ExCo Marketing update\nReceived: Sat 14 Nov 2026\n" +
                      "This week: SASE pages live. {curly} text.\nLiteral {braces}\n", Assert.Single(prompts));
         var item = Assert.Single(Queue())!;
         Assert.Equal(("team-chat", "draft", "Marketing chat: post from 13/11", "marketing"),

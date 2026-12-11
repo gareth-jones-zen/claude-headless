@@ -519,7 +519,7 @@ public static class Cli
             if (name.StartsWith("value.", StringComparison.Ordinal))
                 return job.Values.GetValueOrDefault(name[6..]);
             if (name.StartsWith("context.", StringComparison.Ordinal) && job.Context.TryGetValue(name[8..], out var file))
-                return File.ReadAllText(file, Encoding.UTF8);
+                return Prompts.Context(file);   // in its tiers, if it has them (0.9.0)
             return null;
         }
         string Path1(string template) => settings.Resolve(Jobs.Fill(template, Value, single: true)!);
@@ -579,7 +579,11 @@ public static class Cli
             for (var n = done.Count; n < turns.Count; n++)
             {
                 var turn = turns[n];
-                var prompt = Jobs.Fill(turn.PromptFile is not null ? File.ReadAllText(turn.PromptFile, Encoding.UTF8) : turn.Text!, Value)!;
+                // A prompt file in its tiers (0.9.0): the base with the later tiers spliced in; the first turn after the preamble.
+                var template = turn.PromptFile is not null ? Prompts.Template(turn.PromptFile) : turn.Text!;
+                if (n == 0)
+                    template = Prompts.WithPreamble(job.Preamble, template);
+                var prompt = Jobs.Fill(template, Value)!;
                 foreach (var (from, to) in turn.Replace)
                     prompt = prompt.Replace(from, Jobs.Fill(to, Value), StringComparison.Ordinal);
                 var command = n == 0 ? job.Claude : [.. job.Claude, "--resume", (string)values["turn.1.session"]!];

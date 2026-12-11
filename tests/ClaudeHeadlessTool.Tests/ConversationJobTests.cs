@@ -135,7 +135,7 @@ public sealed class ConversationJobTests : IDisposable
         Assert.True(code == 0, err);
 
         // Message 1 sees neither the headlines nor the input; message 2 resumes it with the headlines filled in.
-        Assert.Equal("Read the files.\n\nDo the read.", calls[0].Prompt);
+        Assert.Equal(Prompts.DefaultPreamble + "\n\nRead the files.\n\nDo the read.", calls[0].Prompt);   // the preamble on the first turn only
         Assert.Equal(["-p", "--output-format", "json"], calls[0].Command);
         Assert.Equal("Compare with:\n- Base up\n\n- Churn down", calls[1].Prompt);
         Assert.Equal(["-p", "--output-format", "json", "--resume", "s-1"], calls[1].Command);

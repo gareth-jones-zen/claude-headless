@@ -87,6 +87,10 @@ public sealed class JobKind
     /// each-steps change may be in. What changed in them during the run is committed, and nothing else; the output is
     /// then a receipt, written after the commit.</summary>
     public IReadOnlyList<string> CommitChanged { get; init; } = [];
+
+    /// <summary>The text the first turn starts with (0.9.0): Prompts.DefaultPreamble unless the job's own `preamble`,
+    /// or the top-level one, says otherwise. Null: none.</summary>
+    public string? Preamble { get; init; } = Prompts.DefaultPreamble;
 }
 
 /// <summary>A queue item to add: source, type, and fields, each a template. OnlyIf (0.6.0): the item is added only
@@ -96,12 +100,16 @@ public sealed record ReviewTemplate(string Source, string Type, IReadOnlyList<(s
 /// <summary>config/claude-headless.toml: the job kinds, and the shared [git] and [review] they use.</summary>
 public sealed class JobsConfig
 {
-    public static readonly string[] KnownKeys = ["job", "git", "review", "log_file", "originals", "originals_root", "schedule", "settle_minutes"];
+    public static readonly string[] KnownKeys = ["job", "git", "review", "log_file", "originals", "originals_root", "schedule", "settle_minutes", "preamble"];
 
     /// <summary>settle_minutes (0.8.0, usually from the base): how long after a wake or logon run-queue retries a schedule
     /// check that failed for a passing reason; 0 turns it off. Used when run-queue is given this file (--config); the
     /// queue task, registered without one, has the default five minutes.</summary>
     public int SettleMinutes { get; init; } = Settling.DefaultMinutes;
+
+    /// <summary>preamble (0.9.0): what each job's first turn starts with, unless the job says otherwise: true (the
+    /// default, Prompts.DefaultPreamble), false (none), or text (instead of it, a template like the prompt). Null: none.</summary>
+    public string? Preamble { get; init; } = Prompts.DefaultPreamble;
 
     /// <summary>The queue task's schedule when the settings say nothing (0.5.0): every 15 minutes, at logon, and a minute after
     /// each unlock, so jobs that waited while the laptop slept start at once (GJ, 19 Nov 2026).</summary>
@@ -190,6 +198,18 @@ public sealed class JobsConfig
                 r.TryGetValue("only_if", out _) ? Text(r, "only_if", $"{where} {key}") : null);
         }
 
+        // The preamble: true (the default), false (none) or text (instead of the default), top-level or a job's own.
+        string? Preamble(object v, Func<Exception> bad) => v switch
+        {
+            true => Prompts.DefaultPreamble,
+            false => null,
+            string s when s.Trim().Length > 0 => s,
+            _ => throw bad(),
+        };
+        var preamble = raw.TryGetValue("preamble", out var pv)
+            ? Preamble(pv, () => new UsageException($"{full}: preamble should be true (the default), false (none) or text (instead of the default)."))
+            : Prompts.DefaultPreamble;
+
         var kinds = new Dictionary<string, JobKind>(StringComparer.Ordinal);
         if (raw.TryGetValue("job", out var j))
         {
@@ -201,7 +221,7 @@ public sealed class JobsConfig
                 string[] keys = ["name", "prompt", "context", "values", "date", "output", "work", "claude", "timeout_minutes", "sections",
                     "body", "must_match", "empty_items", "replace", "frontmatter", "marker", "commit", "commit_body", "review", "failed", "delete_input",
                     "turn", "extract", "prepare", "fresh_work", "body_template", "table", "commit_also", "notify", "skip", "skipped", "schedule",
-                    "each", "commit_changed"];
+                    "each", "commit_changed", "preamble"];
                 foreach (var key in t.Keys)
                     if (!keys.Contains(key))
                         throw Bad(where, $"has an unknown setting '{key}'");
@@ -339,6 +359,9 @@ public sealed class JobsConfig
                     Schedules = schedules,
                     Each = each,
                     CommitChanged = commitChanged,
+                    Preamble = t.TryGetValue("preamble", out var jp)
+                        ? Preamble(jp, () => Bad(where, "preamble should be true (the default), false (none) or text (instead of the default)"))
+                        : preamble,
                 };
             }
         }
@@ -372,6 +395,7 @@ public sealed class JobsConfig
             OriginalsRoot = Optional("originals_root") ?? System.IO.Path.GetDirectoryName(dir) ?? dir,
             Schedule = ReadSchedule(raw, full),
             SettleMinutes = ReadSettleMinutes(raw, full),
+            Preamble = preamble,
         };
     }
 
@@ -413,7 +437,7 @@ public static partial class Jobs
 {
     /// <summary>A template's placeholders: {name}, {name:format}, {name|text if empty}; {{ and }} for braces.</summary>
     [GeneratedRegex(@"\{\{|\}\}|\{([^{}:|]+)(?::([^{}|]*))?(?:\|([^{}]*))?\}", RegexOptions.CultureInvariant)]
-    private static partial Regex Placeholder();
+    internal static partial Regex Placeholder();
 
     /// <summary>Fills a template. Values may be text, a list (joined with "; ") or a date (formatted). A line template
     /// ending "?" is left out (null) when any of its placeholders came out empty. single: values trimmed to one line.</summary>
