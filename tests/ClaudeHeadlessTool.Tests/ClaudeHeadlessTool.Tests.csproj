@@ -15,4 +15,8 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\ClaudeHeadlessTool\ClaudeHeadlessTool.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- Made-up inputs for the prepare steps, and what the PowerShell scripts they replaced made of them (StepTests). -->
+    <None Include="Parity\**" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
 </Project>

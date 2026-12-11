@@ -18,9 +18,11 @@ claude-headless --config FILE autostart on
                                   in progress is left to finish, never stopped)
 claude-headless --config FILE schedule on|off|status
                                   whether run-queue starts this settings file's scheduled jobs
-claude-headless --config FILE job KIND --input FILE [--out FILE] [--force]
+claude-headless --config FILE job KIND --input FILE [--out FILE] [--force] [--prepare-only]
 claude-headless --config FILE queue KIND --input FILE [--now]
                                   put a job on the queue for the runner (0.6.0); --now starts the runner
+claude-headless --config FILE sign-in
+                                  sign in to Microsoft 365 for the pdf prepare step (0.10.0)
 ```
 
 ### [schedule]: when the queue task runs
@@ -186,9 +188,10 @@ A job can also be a conversation with files, such as a monthly report reviewed i
   the turn that was cut off**, from a progress file kept beside the work folder (not in it, where Claude reads).
 - **`[[job.extract]]`s** take text out of the input's `field` or a `file`: cut at `upto`, `tidy` the spacing, keep
   what's `after` and `before` two patterns, or a `pattern`'s first group (no match is a failure). `{extract.NAME}`.
-- **`[[job.prepare]]`s** run before turn 1, in the settings' folder: `run` a command (a non-zero exit fails the
-  job, with what it said) or `copy` a file `to` somewhere, usually into `{work}`. **`fresh_work = true`** empties
-  the work folder first, so Claude finds only what the steps put there.
+- **`[[job.prepare]]`s** run before turn 1, in the settings' folder: built-in steps that copy files, gather them,
+  list an email's links, keep an attachment or make a PDF (below), or `run` a command (a non-zero exit fails the job,
+  with what it said). **`fresh_work = true`** empties the work folder first, so Claude finds only what the steps put
+  there.
 - **`body_template`** is a file the output's body is filled from (`{turn.1}`, `{extract.*}`), instead of a section.
 - **`table`** keeps a CSV from a reply's fenced block (`file`, `turn`, `block`): **rows it doesn't have are added;
   rows it has are never changed.** Where the reply's copy differs, `{table.changes}` says how, column by column
@@ -218,14 +221,109 @@ field = "body"
 tidy = true
 after = '(?i)main points[^\n:]*:'
 
+[[job.prepare]]                       # the deck kept, and a PDF of it made by Microsoft 365 (0.10.0)
+attachment = "*.pptx"
+to = "../reports/{date:yyyy-MM}.pptx"
 [[job.prepare]]
-run = ["powershell", "-NoProfile", "-File", "report/deck-to-pdf.ps1", "-InputJson", "{input.path}", "-Pdf", "{work}/deck.pdf"]
+pdf = "../reports/{date:yyyy-MM}.pptx"
+to = "{work}/deck.pdf"
 
 [[job.turn]]
 prompt = "report/first.md"
 [[job.turn]]
 text = "Now compare with the headlines:\n\n{extract.headlines}"
 ```
+
+### Prepare steps in settings, not scripts (0.10.0)
+
+Everything a job gives Claude is put in place by its `[[job.prepare]]` steps, declared in settings, so a job needs no
+script of its own. Each step is one of these, every value a template (`{work}`, `{input.*}`, `{date:...}`,
+`{extract.*}`), and every path relative to the settings file. Unknown settings in a step are refused.
+
+| Step | What it does |
+|---|---|
+| `copy` + `to` | One path: that file copied to the file `to`. A pattern (`*` within a folder, `?` one character, `**` any folders) or a list: each file found copied into the folder `to`, keeping its path below `from` (or below its pattern's fixed folder) |
+| `gather` + `to` | The files found, in one file: newest first by name, each as `## <name>`, a blank line, its text trimmed; `empty` (default `(none)`) when there are none, and `footer` after |
+| `links` + `to` | Every link in an input field (`links = "body"`), a line each, `- <link>`, in the order they appear, each once, trailing `. , ; : ! ?` taken off; a Microsoft Defender Safe Link unwrapped to its real address (`   (was a Safe Link)` after it), and one that can't be unwrapped left out. `empty` when there are none (default `(no links)`). background-tools-lib's `SafeLinks` |
+| `attachment` + `to` | The input's attachment whose name matches (`attachment = "*.pptx"`, any case), copied to `to`: the first, or with `pick = "largest"` the largest. The input's `attachments` are mail-triage's: `[{name, path, size}]`, saved beside the email |
+| `pdf` + `to` | A PDF of a file: a PDF is copied as it is; an Office file is uploaded to the signed-in person's OneDrive (folder `PDF conversions (temporary)`), fetched back as Graph's PDF (`?format=pdf`) and deleted there (background-tools-lib's `OfficePdf`). Not PowerPoint over COM, which is fragile in a scheduled task. `unless_exists = true` leaves a `to` that's already there (an attached PDF an earlier step kept) |
+| `run` | A command, run in the settings' folder (0.3.0); `nothing_to_do_exit` (0.4.0, below) |
+
+**Choosing files for `copy` and `gather`:**
+
+- **`from`**: the folder the patterns (and `except`) are relative to, and that kept paths are below.
+- **`except`**: patterns of files to leave out (`["research/**/personal/*"]`).
+- **`flat = true`** (copy): each file by its name alone, straight into `to`.
+- **By the date a file's name starts with** (`2026-12-07-...`; with any of these, a file whose name doesn't start
+  with a date is left out): **`days`** or **`months`**, dated within that many back from today (today's date that many
+  days or months ago counts); **`after`**, dated after that date; **`after_latest = { files, pattern }`**, dated
+  after the latest date the pattern's first group finds in the first 20 lines of those files (an earlier report's
+  `weeks: 2026-11-09 to 2026-11-23`: "since the last output"), or after `after` if that's later; **`leave_newest`**,
+  the newest that many left out first (a weekly page is final once the next one is there).
+- **`earlier = { latest, to }`** (copy): also the latest that many of the dated files that `after` or `after_latest`
+  left out, into the folder `to`: the history before the new ones.
+- **`dates_to`** (copy): a file to write `<first> to <last>` in (the dates of the first and last file copied), for a
+  `{context.NAME}` in the frontmatter or a prompt. Kept outside the work folder, it lasts through a usage limit.
+- **`if_none`**: what finding nothing means: `"carry on"` (the default for a pattern or a list, and for `gather`, which
+  then writes `empty`), `"fail"` (the default for one path and for `attachment`), or `"nothing to do"` (the job ends
+  as for `nothing_to_do_exit`: no output, no item, the input deleted, Claude never asked; checked before the step
+  copies anything).
+
+```toml
+# Links and the chat's recent posts, for a reminder job
+[[job.prepare]]
+links = "body"
+to = "{work}/links.md"
+empty = "(no links in the email)"
+[[job.prepare]]
+gather = "../comms/team-chat/general/*.md"
+days = 30
+to = "{work}/recent.md"
+empty = "(no posts or drafts in the last 30 days)"
+footer = "(Posts typed straight into Teams aren't here: only those drafted or posted from files.)"
+
+# A monthly mining job: the final weekly pages since the last report, the eight before, and what the folder knows
+[[job.prepare]]
+copy = "../comms/weekly-updates/whole-team/????-??-??.md"
+to = "{work}/weeks/new"
+leave_newest = 1
+after = "2026-11-02"
+after_latest = { files = "../reports/mining/*.md", pattern = '^weeks:\s*"?\d{4}-\d{2}-\d{2}\s+to\s+(\d{4}-\d{2}-\d{2})' }
+earlier = { latest = 8, to = "{work}/weeks/history" }
+dates_to = "%LOCALAPPDATA%/my-tools/mining/weeks.txt"
+if_none = "nothing to do"
+[[job.prepare]]
+copy = ["projects/*.md", "inbox/*.md", "meetings/*/summaries/*.md"]
+from = ".."
+months = 6
+to = "{work}/known"
+
+# A deck emailed each month: kept in the folder, with a PDF for Claude (an attached PDF if there is one)
+[[job.prepare]]
+attachment = "*.{extract.deck}"
+to = "../reports/{date:yyyy-MM}.{extract.deck}"
+[[job.prepare]]
+attachment = "*.pdf"
+pick = "largest"
+to = "{work}/deck.pdf"
+if_none = "carry on"
+[[job.prepare]]
+pdf = "../reports/{date:yyyy-MM}.{extract.deck}"
+to = "{work}/deck.pdf"
+unless_exists = true
+```
+
+**Signing in for `pdf`.** It signs in as the other tools do, never opening a browser in a job: the shared token
+cache and account from the base settings (`tenant`, `login_hint`, `msal_cache`), asking for `graph_scope` (default
+`Files.ReadWrite.All`, which sharepoint-files asks for too; `Files.ReadWrite` is enough for this step alone). With no
+sign-in to use, the job fails saying so; `claude-headless --config FILE sign-in` signs in at a console. A refusal,
+a file kind Graph can't convert (406), or the network failing fails the job with why, as a failed prepare step does.
+
+**Trying the steps: `job KIND --input FILE --prepare-only`** runs the extracts and the prepare steps, lists what's in
+the work folder (each file and its size), and stops: Claude isn't asked, nothing is written to `output`, no item is
+added and the input is kept. Steps that write outside the work folder still do (a kept deck, a `dates_to` file).
+"Nothing to do" is said and exits 0; a failure is said and exits 1, with no item. A job part-way through its turns
+(waiting to carry on after a usage limit) isn't prepared again.
 
 ### Schedules, skips, nothing to do, file names, originals (0.4.0)
 
@@ -262,7 +360,7 @@ name = "monthly-read"
 output = "../reports/monthly/{date:yyyy-MM}.md"
 # ...
 [[job.prepare]]
-run = ["powershell", "-NoProfile", "-File", "monthly/prepare.ps1", "-Work", "{work}"]
+run = ["%LOCALAPPDATA%/Programs/my-tool/my-tool.exe", "pack", "--work", "{work}"]
 nothing_to_do_exit = 3                            # no new weeks: no report this month
 [[job.schedule]]
 on = "first Wednesday"

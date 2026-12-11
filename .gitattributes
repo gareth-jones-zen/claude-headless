@@ -3,3 +3,5 @@
 *.md text eol=lf
 *.toml text eol=lf
 *.yml text eol=lf
+# The prepare steps' parity fixtures are compared byte for byte (CRLF content, a BOM): never converted.
+tests/ClaudeHeadlessTool.Tests/Parity/** -text

@@ -37,6 +37,14 @@ public sealed class CliHost
         return (done.ExitCode, (done.StandardError.Trim().Length > 0 ? done.StandardError : done.StandardOutput).Trim());
     };
 
+    /// <summary>Makes the `pdf` step's PDFs (0.10.0): background-tools-lib's OfficePdf through the shared sign-in, never a
+    /// browser. Tests give a fake.</summary>
+    public Func<JobsConfig, Action<string>, IPdfMaker> Pdf { get; init; } = (settings, log) => new GraphPdf(settings, log);
+
+    /// <summary>sign-in (0.10.0): a token for the settings' graph_scope, a browser if one is needed. Tests give a fake.</summary>
+    public Action<JobsConfig> SignIn { get; init; } = settings =>
+        new GraphPdf(settings, _ => { }, interactive: true).Client.TokenAsync([settings.GraphScope], interactive: true).GetAwaiter().GetResult();
+
     /// <summary>The command line that queued this run, for putting it back on the queue after a usage limit.</summary>
     public Func<IReadOnlyList<string>> Self { get; init; } = () => [Environment.ProcessPath ?? "claude-headless.exe", .. Environment.GetCommandLineArgs().Skip(1)];
 
@@ -69,7 +77,7 @@ public sealed class CliHost
 public static class Cli
 {
     public const string Usage =
-        "usage: claude-headless [-h] [--version] [--config CONFIG] {status,run-queue,autostart,schedule,job,queue} ...\n\n" +
+        "usage: claude-headless [-h] [--version] [--config CONFIG] {status,run-queue,autostart,schedule,job,queue,sign-in} ...\n\n" +
         "claude-headless: the seat's queue of Claude Code jobs waiting out a usage limit, and jobs defined in settings.\n\n" +
         "    claude-headless status          the limit, if one is in force, and what's queued\n" +
         "    claude-headless run-queue       queue any scheduled jobs that are due, then run queued jobs one at a time,\n" +
@@ -85,9 +93,14 @@ public static class Cli
         "                                    checked and written where the settings say, committed, and a review item\n" +
         "        --out FILE                  write the output there instead: no commit, no review item, input kept\n" +
         "        --force                     run it even if its output is there already\n" +
+        "        --prepare-only              run the extracts and prepare steps, say what's in the work folder, and\n" +
+        "                                    stop: no Claude, no output, no item, the input kept\n" +
         "    claude-headless --config FILE queue KIND --input FILE\n" +
         "                                    put a job from the settings on the queue, for the queue runner\n" +
-        "        --now                       and start the runner now, rather than at the queue task's next run\n";
+        "        --now                       and start the runner now, rather than at the queue task's next run\n" +
+        "    claude-headless --config FILE sign-in\n" +
+        "                                    sign in to Microsoft 365 for the pdf prepare step (graph_scope), a browser\n" +
+        "                                    if needed; the other tools' sign-in is shared\n";
 
     /// <summary>Kept beside the work folder (not in it: Claude reads there) between a usage limit and the rerun: the
     /// input, and each finished turn's session and reply, so the rerun carries on from the turn that was cut off.</summary>
@@ -122,6 +135,8 @@ public static class Cli
             return Autostart(args.Skip(1).ToList(), config, host);
         if (args.Count > 0 && args[0] == "queue")
             return QueueJob(args.Skip(1).ToList(), config, host);
+        if (args.Count > 0 && args[0] == "sign-in")
+            return SignIn(args.Skip(1).ToList(), config, host);
         if (args.Count == 1 && args[0] == "run-queue")
         {
             // The scheduled jobs that are due go on the queue first, so this run starts them. Just after a wake or logon a
@@ -161,7 +176,7 @@ public static class Cli
             });
 
         string? kind = null, input = null, outFile = null;
-        var force = false;
+        bool force = false, prepareOnly = false;
         for (var i = 1; i < args.Count; i++)
         {
             if (args[i] == "--input" && i + 1 < args.Count)
@@ -170,6 +185,8 @@ public static class Cli
                 outFile = args[++i];
             else if (args[i] == "--force")
                 force = true;
+            else if (args[i] == "--prepare-only")
+                prepareOnly = true;
             else if (kind is null && !args[i].StartsWith('-'))
                 kind = args[i];
             else
@@ -182,7 +199,7 @@ public static class Cli
             var settings = JobsConfig.Load(config, host.Env);
             if (!settings.Kinds.TryGetValue(kind, out var job))
                 throw new UsageException($"No job called '{kind}' in {settings.Path} (there are: {string.Join(", ", settings.Kinds.Keys)}).");
-            return RunJob(settings, job, Path.GetFullPath(input), outFile is null ? null : Path.GetFullPath(outFile), host, force);
+            return RunJob(settings, job, Path.GetFullPath(input), outFile is null ? null : Path.GetFullPath(outFile), host, force, prepareOnly);
         }
         catch (UsageException error)
         {
@@ -499,7 +516,8 @@ public static class Cli
     /// <summary>One job, start to finish. The output already there: nothing to do (unless forced). A usage limit: back
     /// on the queue for after the reset, carrying on from the turn it reached. A reply that isn't the shape the settings
     /// ask for, a step or Claude failing: a "failed" review item (if the settings give one) and exit 1, the input kept.</summary>
-    internal static int RunJob(JobsConfig settings, JobKind job, string inputPath, string? outFile, CliHost host, bool force = false)
+    internal static int RunJob(JobsConfig settings, JobKind job, string inputPath, string? outFile, CliHost host, bool force = false,
+        bool prepareOnly = false)
     {
         var log = Logger.Create(settings.LogFile, host.Out, stampEcho: false);
         var input = JsonNode.Parse(File.ReadAllText(inputPath, Encoding.UTF8)) as JsonObject
@@ -528,7 +546,7 @@ public static class Cli
         string Shown(string path) => settings.Git is { } g && path.StartsWith(g.Repo, StringComparison.OrdinalIgnoreCase)
             ? Path.GetRelativePath(g.Repo, path).Replace('\\', '/') : path;
         values["output"] = Shown(target);
-        if (outFile is null && File.Exists(target) && !force)
+        if (outFile is null && File.Exists(target) && !force && !prepareOnly)
         {
             log($"job {job.Name}: {Shown(target)} exists already, nothing to do");
             return 0;
@@ -543,7 +561,7 @@ public static class Cli
         // A job that edits in place (commit_changed): what git already sees as changed, before the job touches anything,
         // so only what the job changed is committed. Kept until the job finishes, so a rerun after a usage limit (which
         // may have cut Claude off half way through its edits) still counts the earlier attempt's edits as the job's.
-        Committer? inPlace = settings.Git is { Commit: true } inPlaceGit && job.CommitChanged.Count > 0 && outFile is null
+        Committer? inPlace = settings.Git is { Commit: true } inPlaceGit && job.CommitChanged.Count > 0 && outFile is null && !prepareOnly
             ? host.Committer(inPlaceGit.Repo) : null;
         var snapshot = inPlace is null ? null : Changes.SnapshotFile(host.Queue.Home, job.Name, inputPath);
         IReadOnlyDictionary<string, string>? before = null;
@@ -558,6 +576,8 @@ public static class Cli
             var turns = job.Turns.Count > 0 ? job.Turns : [new TurnSpec(job.Prompt, null, [])];
             var progressPath = Progress(work);
             var done = LoadProgress(progressPath, inputPath);
+            if (prepareOnly && done.Count > 0)
+                throw new UsageException($"this input is part-way through ({done.Count} of {turns.Count} turns done, waiting to carry on): its work folder isn't prepared again");
             if (done.Count == 0)
             {
                 if (job.FreshWork && Directory.Exists(work))
@@ -567,8 +587,15 @@ public static class Cli
                     Directory.Delete(work, true);
                 }   // nothing left from another run: the method may depend on what's here
                 Directory.CreateDirectory(work);
+                var context = new Steps.Context(t => Jobs.Fill(t, Value, single: true)!, settings.Resolve, input, host.Today(), log, job.Name,
+                    () => host.Pdf(settings, log));
                 foreach (var step in job.Prepare)
-                    Prepare(step, Value, settings, host, log, job.Name);
+                    Prepare(step, context, settings, host, log, job.Name);
+                if (prepareOnly)
+                {
+                    PreparedOnly(job, work, host);
+                    return 0;
+                }
             }
             else
                 log($"job {job.Name}: carrying on from turn {done.Count + 1} (turns before it finished earlier)");
@@ -640,12 +667,20 @@ public static class Cli
         catch (NothingToDoException nothing)
         {
             log($"job {job.Name}: nothing to do{(nothing.Message.Length > 0 ? $": {nothing.Message}" : "")}");
+            if (prepareOnly)
+                return 0;
             if (outFile is null)
                 Finish(job, inputPath, work, snapshot);
             return 0;
         }
         catch (Exception error) when (error is InvalidDataException or ClaudeRunException or TimeoutException or IOException)
         {
+            if (prepareOnly)
+            {
+                log($"job {job.Name}: prepare failed: {error.Message}");
+                host.Err.WriteLine($"couldn't prepare the job: {error.Message}");
+                return 1;
+            }
             return Failed(settings, job, Value, values, error.Message, log, host);
         }
         foreach (var (from, to) in job.Replace)
@@ -868,23 +903,58 @@ public static class Cli
             File.Delete(Progress(work));
     }
 
-    private static void Prepare(PrepareStep step, Func<string, object?> value, JobsConfig settings, CliHost host, Action<string> log, string job)
+    /// <summary>One prepare step: a command (run) here, the built-in steps in Steps.</summary>
+    private static void Prepare(PrepareStep step, Steps.Context context, JobsConfig settings, CliHost host, Action<string> log, string job)
     {
-        if (step.Copy is not null)
+        if (step.Kind != StepKind.Run)
         {
-            var from = settings.Resolve(Jobs.Fill(step.Copy, value, single: true)!);
-            var to = settings.Resolve(Jobs.Fill(step.To!, value, single: true)!);
-            Directory.CreateDirectory(Path.GetDirectoryName(to)!);
-            File.Copy(from, to, true);
+            Steps.Do(step, context);
             return;
         }
-        var argv = step.Run!.Select(a => Jobs.Fill(a, value, single: true)!).Select(a => a.Contains('/') || a.Contains('\\') ? settings.Resolve(a) : a).ToList();
+        var argv = step.Run!.Select(context.Fill).Select(a => a.Contains('/') || a.Contains('\\') ? settings.Resolve(a) : a).ToList();
         var (exit, output) = host.RunStep(argv, settings.Dir);
         if (step.NothingToDoExit is { } nothing && exit == nothing)
             throw new NothingToDoException(PyStr.Head(output, 300));
         if (exit != 0)
             throw new InvalidDataException($"prepare step {Path.GetFileName(argv[0])} exited {exit}: {PyStr.Head(output, 300)}");
         log($"job {job}: prepared ({Path.GetFileName(argv.Count > 1 ? argv[^1] : argv[0])})");
+    }
+
+    /// <summary>--prepare-only (0.10.0): what the steps left in the work folder, a line a file with its size, so the
+    /// steps can be checked without asking Claude.</summary>
+    private static void PreparedOnly(JobKind job, string work, CliHost host)
+    {
+        var files = Directory.Exists(work) ? Directory.EnumerateFiles(work, "*", SearchOption.AllDirectories).Order(StringComparer.OrdinalIgnoreCase).ToList() : [];
+        host.Out.WriteLine($"job {job.Name}: prepared only (--prepare-only), Claude not asked; {files.Count} file(s) in {work}:");
+        foreach (var file in files)
+            host.Out.WriteLine($"  {Path.GetRelativePath(work, file).Replace('\\', '/')} ({new FileInfo(file).Length:N0} bytes)");
+    }
+
+    /// <summary>sign-in (0.10.0): a token for the pdf step's permission, through the shared token cache, opening a
+    /// browser if one is needed (at a console only).</summary>
+    private static int SignIn(List<string> args, string? config, CliHost host)
+    {
+        if (args.Count > 0)
+            return Bad(host, $"unrecognized arguments: {string.Join(" ", args)}");
+        if (config is null)
+            return Bad(host, "sign-in needs --config FILE (its tenant, login_hint, msal_cache and graph_scope)");
+        try
+        {
+            var settings = JobsConfig.Load(config, host.Env);
+            host.SignIn(settings);
+            host.Out.WriteLine($"Signed in: the pdf prepare step can use {settings.GraphScope}.");
+            return 0;
+        }
+        catch (UsageException error)
+        {
+            host.Err.WriteLine(error.Message);
+            return 2;
+        }
+        catch (Exception error)
+        {
+            host.Err.WriteLine($"Couldn't sign in: {FailureText.Line(error)}");
+            return 1;
+        }
     }
 
     private static List<(string Session, string Reply)> LoadProgress(string path, string input)

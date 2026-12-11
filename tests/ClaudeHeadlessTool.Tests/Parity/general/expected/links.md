@@ -1,0 +1,7 @@
+- https://forms.office.com/r/AbC123?origin=lprlink   (was a Safe Link)
+- https://intranet.example.com/events/winter-social
+- https://intranet.example.com/parking
+- https://example.com/a
+- https://example.com/b
+- https://example.com/c
+- https://example.com/d

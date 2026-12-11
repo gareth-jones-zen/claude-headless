@@ -28,10 +28,6 @@ public sealed record TurnSpec(string? PromptFile, string? Text, IReadOnlyList<(s
 /// match), trimmed.</summary>
 public sealed record ExtractSpec(string Name, string? Field, string? File, Regex? Upto, bool Tidy, Regex? After, Regex? Before, Regex? Pattern);
 
-/// <summary>A step before Claude (0.3.0): copy a file, or run a command, each a template. A command that exits with
-/// NothingToDoExit (0.4.0) means there's nothing to do this time: no output, no item, the input deleted.</summary>
-public sealed record PrepareStep(IReadOnlyList<string>? Run, string? Copy, string? To, int? NothingToDoExit = null);
-
 /// <summary>A prepare step said there's nothing to do (0.4.0), with what it said.</summary>
 public sealed class NothingToDoException(string message) : Exception(message);
 
@@ -100,7 +96,22 @@ public sealed record ReviewTemplate(string Source, string Type, IReadOnlyList<(s
 /// <summary>config/claude-headless.toml: the job kinds, and the shared [git] and [review] they use.</summary>
 public sealed class JobsConfig
 {
-    public static readonly string[] KnownKeys = ["job", "git", "review", "log_file", "originals", "originals_root", "schedule", "settle_minutes", "preamble"];
+    public static readonly string[] KnownKeys = ["job", "git", "review", "log_file", "originals", "originals_root", "schedule", "settle_minutes", "preamble",
+        "tenant", "login_hint", "msal_cache", "graph_scope"];
+
+    /// <summary>The permission the `pdf` prepare step asks for (0.10.0): Files.ReadWrite.All by default, which reaches the
+    /// signed-in person's OneDrive (as sharepoint-files' default does); Files.ReadWrite is enough for the step alone.</summary>
+    public const string DefaultGraphScope = "Files.ReadWrite.All";
+
+    /// <summary>Signing in to Microsoft 365 for the `pdf` step (0.10.0), as every tool does: usually from the base
+    /// settings (tenant, login_hint, msal_cache: the shared token cache), and graph_scope.</summary>
+    public string? Tenant { get; init; }
+
+    public string? LoginHint { get; init; }
+
+    public string? MsalCache { get; init; }
+
+    public string GraphScope { get; init; } = DefaultGraphScope;
 
     /// <summary>settle_minutes (0.8.0, usually from the base): how long after a wake or logon run-queue retries a schedule
     /// check that failed for a passing reason; 0 turns it off. Used when run-queue is given this file (--config); the
@@ -258,16 +269,7 @@ public sealed class JobsConfig
                     Rx(e, "upto"), e.TryGetValue("tidy", out var ti) && ti is true, Rx(e, "after"), Rx(e, "before"), Rx(e, "pattern"))).ToList();
                 if (extracts.Any(e => (e.Field is null) == (e.File is null)))
                     throw Bad(where, "each [[job.extract]] needs field (from the input) or file, not both");
-                var prepare = Tables("prepare").Select(p => new PrepareStep(
-                    p.TryGetValue("run", out _) ? Texts(p, "run", where) : null,
-                    p.TryGetValue("copy", out _) ? Text(p, "copy", where) : null,
-                    p.TryGetValue("to", out _) ? Text(p, "to", where) : null,
-                    p.TryGetValue("nothing_to_do_exit", out var nx) ? nx is long nl && nl is >= 1 and <= 255 ? (int)nl
-                        : throw Bad(where, "nothing_to_do_exit should be an exit code, 1 to 255") : null)).ToList();
-                if (prepare.Any(p => (p.Run is null) == (p.Copy is null) || (p.Copy is not null && p.To is null)))
-                    throw Bad(where, "each [[job.prepare]] needs run, or copy with to");
-                if (prepare.Any(p => p.NothingToDoExit is not null && p.Run is null))
-                    throw Bad(where, "nothing_to_do_exit goes with a prepare step's run");
+                var prepare = Tables("prepare").Select(p => Steps.Read(p, what => Bad(where, what))).ToList();
                 var schedules = new List<ScheduleSpec>();
                 foreach (var st in Tables("schedule"))
                 {
@@ -396,6 +398,11 @@ public sealed class JobsConfig
             Schedule = ReadSchedule(raw, full),
             SettleMinutes = ReadSettleMinutes(raw, full),
             Preamble = preamble,
+            Tenant = raw.TryGetValue("tenant", out var tenant) && tenant is string { Length: > 0 } tenantText ? tenantText : null,
+            LoginHint = raw.TryGetValue("login_hint", out var lh) && lh is string { Length: > 0 } lhs ? lhs : null,
+            MsalCache = Optional("msal_cache"),
+            GraphScope = raw.TryGetValue("graph_scope", out var gs) ? gs is string { Length: > 0 } gss ? gss
+                : throw new UsageException($"{full}: graph_scope should be text, a permission such as Files.ReadWrite.All.") : DefaultGraphScope,
         };
     }
 

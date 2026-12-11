@@ -7,6 +7,7 @@
     <ProjectReference Include="$(BackgroundToolsLib)src\PyCompat\PyCompat.csproj" />
     <ProjectReference Include="$(BackgroundToolsLib)src\Frontmatter\Frontmatter.csproj" />
     <ProjectReference Include="$(BackgroundToolsLib)src\Tiers\Tiers.csproj" />
+    <ProjectReference Include="$(BackgroundToolsLib)src\M365Graph\M365Graph.csproj" />
     <PackageReference Include="Tomlyn" Version="2.11.1" />
   </ItemGroup>
   <ItemGroup>
