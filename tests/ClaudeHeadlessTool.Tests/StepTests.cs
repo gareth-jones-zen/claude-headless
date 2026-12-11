@@ -406,6 +406,185 @@ public sealed class StepTests : IDisposable
         Assert.Equal(0, Run("job", "c", "--input", P("in.json"), "--prepare-only").Code);
     }
 
+    // ---------------------------------------------------------------- skip_marked (0.11.0)
+
+    private const string MarkedJob = """
+        [[job]]
+        name = "c"
+        prompt = "prompt.md"
+        output = "out/x.md"
+        work = "work"
+        [[job.prepare]]
+        copy = "notes/**/*"
+        to = "{work}/known"
+        skip_marked = true
+        """;
+
+    private void Note(string name, string text)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(P("notes", name))!);
+        File.WriteAllText(P("notes", name), text);
+    }
+
+    [Fact]
+    public void Skip_marked_leaves_out_each_marked_markdown_file_and_logs_its_path_only()
+    {
+        File.WriteAllText(P("prompt.md"), "x");
+        File.WriteAllText(P("in.json"), """{"received": "2026-12-07T09:00:00Z"}""");
+        Note("personnel.md", "---\ntitle: A\ndata-sensitivity: Personnel\n---\nSECRET-A\n");
+        Note("need.md", "---\ndata-sensitivity: need-to-know\n---\nSECRET-B\n");
+        Note("need-spaced.md", "---\ndata-sensitivity: \"internal; need to know\"\n---\nSECRET-C\n");
+        Note("deep/confidential.md", "---\r\nData-Sensitivity : CONFIDENTIAL\r\n---\r\nSECRET-D\r\n");
+        Note("nda.md", "---\ndata-sensitivity: under NDA\n---\nSECRET-E\n");
+        Note("mentions.md", "---\ndata-sensitivity: internal, no personnel content\n---\nSECRET-F\n");   // fails safe
+        Note("unmarked.md", "---\ntitle: B\ndata-sensitivity: internal\n---\nkept\n");
+        Note("agenda.md", "---\ndata-sensitivity: internal, standard agenda\n---\nkept\n");   // NDA is a whole word
+        Note("no-frontmatter.md", "data-sensitivity: personnel\n\nkept: not in a frontmatter\n");
+        Note("below.md", "---\ntitle: C\n---\ndata-sensitivity: personnel\n");   // after the frontmatter: not a marking
+        Note("table.csv", "---\ndata-sensitivity: personnel\n---\n");   // not markdown: unaffected
+        Settings(MarkedJob);
+
+        var (code, output, err) = Run("job", "c", "--input", P("in.json"), "--prepare-only");
+
+        Assert.True(code == 0, err);
+        Assert.Equal(["known/agenda.md", "known/below.md", "known/no-frontmatter.md", "known/table.csv", "known/unmarked.md"], Tree(P("work")).Keys);
+        foreach (var name in new[] { "deep\\confidential.md", "mentions.md", "nda.md", "need-spaced.md", "need.md", "personnel.md" })
+            Assert.Contains($"job c: prepared: skipped {P("notes", name)} (marked personnel, need-to-know, confidential or NDA)", output);
+        Assert.Equal(6, output.Split('\n').Count(l => l.Contains("prepared: skipped ")));
+        Assert.DoesNotContain("SECRET", output);
+        Assert.Contains("copied 5 file(s)", output);
+    }
+
+    [Fact]
+    public void Without_skip_marked_marked_files_are_copied_as_before()
+    {
+        File.WriteAllText(P("prompt.md"), "x");
+        File.WriteAllText(P("in.json"), """{"received": "2026-12-07T09:00:00Z"}""");
+        Note("personnel.md", "---\ndata-sensitivity: personnel\n---\n");
+        Settings(MarkedJob.Replace("skip_marked = true", ""));
+        Assert.Equal(0, Run("job", "c", "--input", P("in.json"), "--prepare-only").Code);
+        Assert.Equal(["known/personnel.md"], Tree(P("work")).Keys);
+    }
+
+    [Fact]
+    public void Skip_marked_works_for_one_file_gather_and_earlier_and_all_skipped_is_what_if_none_says()
+    {
+        File.WriteAllText(P("prompt.md"), "x");
+        File.WriteAllText(P("in.json"), """{"received": "2026-12-07T09:00:00Z"}""");
+        Note("one.md", "---\ndata-sensitivity: confidential\n---\n");
+        Note("dated/2026-11-01-old.md", "---\ndata-sensitivity: personnel\n---\nSECRET\n");
+        Note("dated/2026-11-02-old.md", "old\n");
+        Note("dated/2026-12-01-new.md", "---\ndata-sensitivity: nda\n---\nSECRET\n");
+        Settings("""
+            [[job]]
+            name = "c"
+            prompt = "prompt.md"
+            output = "out/x.md"
+            work = "work"
+            [[job.prepare]]
+            copy = "notes/one.md"
+            to = "{work}/one.md"
+            skip_marked = true
+            [[job.prepare]]
+            gather = "notes/dated/*.md"
+            to = "{work}/gathered.md"
+            skip_marked = true
+            [[job.prepare]]
+            copy = "notes/dated/*.md"
+            to = "{work}/new"
+            after = "2026-11-30"
+            earlier = { latest = 5, to = "{work}/history" }
+            skip_marked = true
+            if_none = "nothing to do"
+            """);
+
+        var (code, output, err) = Run("job", "c", "--input", P("in.json"), "--prepare-only");
+
+        Assert.True(code == 0, err);
+        Assert.Contains("nothing to do: no file matching notes/dated/*.md whose name starts with a date after 2026-11-30 (1 skipped as marked)", output);
+        Assert.Equal(["gathered.md"], Tree(P("work")).Keys);   // one.md skipped; the copy stopped before copying anything
+        Assert.Equal("## 2026-11-02-old.md\n\nold\n", File.ReadAllText(P("work", "gathered.md")));
+        Assert.Contains($"skipped {P("notes", "one.md")}", output);
+    }
+
+    // ---------------------------------------------------------------- days with after_latest (0.11.0)
+
+    private const string DaysAndLatest = """
+        [[job]]
+        name = "mine"
+        prompt = "prompt.md"
+        context = { weeks = "state/weeks.txt" }
+        output = "out/{date:yyyy-MM}.md"
+        work = "work"
+        fresh_work = true
+        [[job.prepare]]
+        copy = "weeks/????-??-??.md"
+        to = "{work}/new"
+        leave_newest = 1
+        days = 42
+        after_latest = { files = "reports/*.md", pattern = '^weeks:\s*"?\d{4}-\d{2}-\d{2}\s+to\s+(\d{4}-\d{2}-\d{2})' }
+        earlier = { latest = 3, to = "{work}/history" }
+        dates_to = "state/weeks.txt"
+        if_none = "nothing to do"
+        """;
+
+    /// <summary>A weekly page every Monday from 2026-08-31 to 2026-12-07 (today is 2026-12-11).</summary>
+    private void Weeks()
+    {
+        Directory.CreateDirectory(P("weeks"));
+        Directory.CreateDirectory(P("reports"));
+        for (var d = new DateOnly(2026, 8, 31); d <= Today; d = d.AddDays(7))
+            File.WriteAllText(P("weeks", d.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture) + ".md"), "a week\n");
+        File.WriteAllText(P("prompt.md"), "x");
+        File.WriteAllText(P("in.json"), """{"received": "2026-12-07T09:00:00Z"}""");
+        Settings(DaysAndLatest);
+    }
+
+    private string[] Names(string folder) =>
+        Directory.Exists(P("work", folder)) ? Directory.GetFiles(P("work", folder)).Select(f => Path.GetFileName(f)).Order(StringComparer.Ordinal).ToArray() : [];
+
+    [Fact]
+    public void Days_with_after_latest_and_no_earlier_output_takes_the_days_and_the_history_before_them()
+    {
+        Weeks();   // no report yet: a first run takes at most six weeks (from 2026-10-30)
+        var (code, _, err) = Run("job", "mine", "--input", P("in.json"), "--prepare-only");
+        Assert.True(code == 0, err);
+        Assert.Equal(["2026-11-02.md", "2026-11-09.md", "2026-11-16.md", "2026-11-23.md", "2026-11-30.md"], Names("new"));   // 12-07 the newest, left
+        Assert.Equal(["2026-10-12.md", "2026-10-19.md", "2026-10-26.md"], Names("history"));
+        Assert.Equal("2026-11-02 to 2026-11-30", File.ReadAllText(P("state", "weeks.txt")));
+    }
+
+    [Fact]
+    public void Days_with_after_latest_applies_both_the_later_bound_winning()
+    {
+        Weeks();
+        // A recent report: after_latest is the later bound, so only what came after it is new.
+        File.WriteAllText(P("reports", "2026-11.md"), "---\nweeks: 2026-11-02 to 2026-11-16\n---\n");
+        Assert.Equal(0, Run("job", "mine", "--input", P("in.json"), "--prepare-only").Code);
+        Assert.Equal(["2026-11-23.md", "2026-11-30.md"], Names("new"));
+        Assert.Equal(["2026-11-02.md", "2026-11-09.md", "2026-11-16.md"], Names("history"));
+
+        // A report long ago: days is the later bound, and the history is the weeks just before the window, with no gap.
+        File.WriteAllText(P("reports", "2026-11.md"), "---\nweeks: 2026-08-31 to 2026-09-07\n---\n");
+        var (code, output, err) = Run("job", "mine", "--input", P("in.json"), "--prepare-only");
+        Assert.True(code == 0, err);
+        Assert.Equal(["2026-11-02.md", "2026-11-09.md", "2026-11-16.md", "2026-11-23.md", "2026-11-30.md"], Names("new"));
+        Assert.Equal(["2026-10-12.md", "2026-10-19.md", "2026-10-26.md"], Names("history"));
+        Assert.Contains("copied 5 file(s)", output);
+    }
+
+    [Fact]
+    public void Days_with_after_latest_and_nothing_after_the_latest_is_nothing_to_do()
+    {
+        Weeks();
+        File.WriteAllText(P("reports", "2026-12.md"), "---\nweeks: 2026-11-23 to 2026-11-30\n---\n");
+        var (code, output, err) = Run("job", "mine", "--input", P("in.json"), "--prepare-only");
+        Assert.True(code == 0, err);
+        Assert.Contains("nothing to do: no file matching weeks/????-??-??.md whose name starts with a date after 2026-11-30 from 2026-10-30 on (the newest 1 left out)", output);
+        Assert.Empty(Names("new"));
+        Assert.Empty(Names("history"));
+    }
+
     // ---------------------------------------------------------------- settings
 
     [Theory]
@@ -415,7 +594,9 @@ public sealed class StepTests : IDisposable
     [InlineData("copy = \"a\"\nto = \"b\"\nnothing_to_do_exit = 3", "nothing_to_do_exit goes with a prepare step's run")]
     [InlineData("copy = \"a\"\nto = \"b\"\ndays = 3", "one file is copied to `to` as it is")]
     [InlineData("copy = \"a/*\"\nto = \"b\"\ndays = 3\nmonths = 1", "days or months, not both")]
-    [InlineData("copy = \"a/*\"\nto = \"b\"\nearlier = { latest = 2, to = \"c\" }", "earlier needs after or after_latest")]
+    [InlineData("copy = \"a/*\"\nto = \"b\"\nearlier = { latest = 2, to = \"c\" }", "earlier needs after, after_latest, days or months")]
+    [InlineData("copy = \"a/*\"\nto = \"b\"\nskip_marked = \"yes\"", "skip_marked should be true or false")]
+    [InlineData("pdf = \"a.pptx\"\nto = \"b\"\nskip_marked = true", "[[job.prepare]] pdf has an unknown setting 'skip_marked'")]
     [InlineData("copy = \"a/*\"\nto = \"b\"\nif_none = \"skip\"", "if_none should be")]
     [InlineData("copy = \"a/*\"\nto = \"b\"\nafter_latest = { files = \"r/*.md\", pattern = 'weeks' }", "after_latest's pattern needs a group")]
     [InlineData("links = \"body\"\nto = \"b\"\ndays = 2", "[[job.prepare]] links has an unknown setting 'days'")]

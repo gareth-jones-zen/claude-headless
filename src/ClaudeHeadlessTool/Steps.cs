@@ -10,7 +10,7 @@ using WinBackground;
 namespace ClaudeHeadlessTool;
 
 /// <summary>What a [[job.prepare]] step does: run a command (0.3.0), copy files (0.3.0; patterns, folders and dates
-/// 0.10.0), gather files into one, list an input's links, keep an attachment, or make a PDF (0.10.0).</summary>
+/// 0.10.0; skip_marked 0.11.0), gather files into one, list an input's links, keep an attachment, or make a PDF (0.10.0).</summary>
 public enum StepKind { Run, Copy, Gather, Links, Attachment, Pdf }
 
 /// <summary>What a step does when it finds nothing: fail the job, carry on, or end it as "nothing to do this time".</summary>
@@ -56,6 +56,10 @@ public sealed record PrepareStep(StepKind Kind)
     public bool Largest { get; init; }
     public bool UnlessExists { get; init; }
 
+    /// <summary>copy and gather (0.11.0): leave out a markdown file whose frontmatter's data-sensitivity names
+    /// personnel, need-to-know, confidential or NDA (Steps.Marked).</summary>
+    public bool SkipMarked { get; init; }
+
     /// <summary>Whether files are chosen by the dates their names start with (yyyy-MM-dd): any of the date settings.</summary>
     public bool Dated => Days is not null || Months is not null || After is not null || AfterLatest is not null || LeaveNewest > 0
                          || Earlier is not null || DatesTo is not null;
@@ -80,8 +84,8 @@ public static partial class Steps
     private static readonly Dictionary<string, string[]> Allowed = new(StringComparer.Ordinal)
     {
         ["run"] = ["run", "nothing_to_do_exit"],
-        ["copy"] = ["copy", "to", "from", "except", "flat", "if_none", .. Dating],
-        ["gather"] = ["gather", "to", "from", "except", "empty", "footer", "if_none", "days", "months", "after", "after_latest", "leave_newest"],
+        ["copy"] = ["copy", "to", "from", "except", "flat", "if_none", "skip_marked", .. Dating],
+        ["gather"] = ["gather", "to", "from", "except", "empty", "footer", "if_none", "skip_marked", "days", "months", "after", "after_latest", "leave_newest"],
         ["links"] = ["links", "to", "empty"],
         ["attachment"] = ["attachment", "to", "pick", "if_none"],
         ["pdf"] = ["pdf", "to", "unless_exists"],
@@ -168,8 +172,8 @@ public static partial class Steps
             if (ev is not TomlTable et || et.Keys.Any(k => k is not ("latest" or "to")) || et["to"] is not string { Length: > 0 } eto
                 || !(et.TryGetValue("latest", out var el) && el is long n && n >= 1))
                 throw bad($"[[job.prepare]] {verb}: earlier should be a table: latest (how many) and to (a folder)");
-            if (!p.ContainsKey("after") && afterLatest is null)
-                throw bad($"[[job.prepare]] {verb}: earlier needs after or after_latest (it's the files they leave out)");
+            if (!p.ContainsKey("after") && afterLatest is null && !p.ContainsKey("days") && !p.ContainsKey("months"))
+                throw bad($"[[job.prepare]] {verb}: earlier needs after, after_latest, days or months (it's the files they leave out)");
             earlier = new EarlierFiles((int)(long)et["latest"], eto);
         }
         return new PrepareStep(verb == "copy" ? StepKind.Copy : StepKind.Gather)
@@ -178,6 +182,7 @@ public static partial class Steps
             Days = Count("days", 1), Months = Count("months", 1), After = Optional("after"), AfterLatest = afterLatest,
             LeaveNewest = Count("leave_newest", 1) ?? 0, Earlier = earlier, DatesTo = Optional("dates_to"),
             IfNone = None(patterned ? IfNone.CarryOn : IfNone.Fail), Empty = Optional("empty"), Footer = Optional("footer"),
+            SkipMarked = Flag("skip_marked"),
         };
     }
 
@@ -201,6 +206,11 @@ public static partial class Steps
                 {
                     if (None(step, $"no file to copy: {from}"))
                         return;
+                }
+                if (step.SkipMarked && Marked(from))
+                {
+                    c.Log($"job {c.Job}: prepared: skipped {from} (marked {MarkedWords})");
+                    return;
                 }
                 Directory.CreateDirectory(Path.GetDirectoryName(to)!);
                 File.Copy(from, to, true);
@@ -317,9 +327,13 @@ public static partial class Steps
             since = c.Today.AddDays(-days).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         else if (step.Months is { } months)
             since = c.Today.AddMonths(-months).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-        var chosen = dated.Where(f => (cut is null || string.CompareOrdinal(f.Date, cut) > 0) && (since is null || string.CompareOrdinal(f.Date, since) >= 0)).ToList();
-        var earlier = step.Earlier is { } e && cut is not null
-            ? dated.Where(f => string.CompareOrdinal(f.Date, cut) <= 0).TakeLast(e.Latest).ToList() : [];
+        // Every date setting is a lower bound, and they all apply: a file is new when it's after the cut (after,
+        // after_latest) and within days or months. What they leave out is older than every new file, so earlier is
+        // the latest few of those: the history just before the new ones, with no gap between the two.
+        bool New(Found f) => (cut is null || string.CompareOrdinal(f.Date, cut) > 0) && (since is null || string.CompareOrdinal(f.Date, since) >= 0);
+        var chosen = dated.Where(New).ToList();
+        var earlier = step.Earlier is { } e && (cut is not null || since is not null)
+            ? dated.Where(f => !New(f)).TakeLast(e.Latest).ToList() : [];
         asked.Append(" whose name starts with a date");
         if (cut is not null)
             asked.Append($" after {cut}");
@@ -339,6 +353,14 @@ public static partial class Steps
     private static void Files(PrepareStep step, Context c)
     {
         var (chosen, earlier, asked) = Choose(step, c, Find(step, c));
+        if (step.SkipMarked)
+        {
+            var before = chosen.Count;
+            chosen = Unmarked(chosen, c);
+            earlier = Unmarked(earlier, c);
+            if (chosen.Count < before)
+                asked += $" ({before - chosen.Count} skipped as marked)";
+        }
         var to = c.Resolve(c.Fill(step.To!));
         if (chosen.Count == 0 && None(step, asked) && step.Kind == StepKind.Copy)
         {
@@ -370,6 +392,44 @@ public static partial class Steps
             Write(c.Resolve(c.Fill(step.DatesTo)), chosen.Count == 0 ? "" : $"{chosen[0].Date} to {chosen[^1].Date}");
         c.Log($"job {c.Job}: prepared: copied {chosen.Count} file(s) to {to}{more}");
     }
+
+    /// <summary>The files not marked (Marked), each one left out logged by its path, never its content.</summary>
+    private static List<Found> Unmarked(List<Found> files, Context c)
+    {
+        var kept = new List<Found>(files.Count);
+        foreach (var file in files)
+            if (Marked(file.Full))
+                c.Log($"job {c.Job}: prepared: skipped {file.Full} (marked {MarkedWords})");
+            else
+                kept.Add(file);
+        return kept;
+    }
+
+    private const string MarkedWords = "personnel, need-to-know, confidential or NDA";
+
+    /// <summary>Whether a markdown file (.md) is marked: a line of its YAML frontmatter (between a first line of "---"
+    /// and the next "---") is `data-sensitivity: ...` whose value names personnel, need-to-know (or "need to know"),
+    /// confidential or NDA, in any case. It fails safe: a value that merely mentions one ("no personnel content") counts
+    /// too. A file with no frontmatter, or none of those, isn't marked; nor is any other kind of file. The same test the
+    /// right-hand kit's kit-candidates pack uses.</summary>
+    internal static bool Marked(string path)
+    {
+        if (!path.EndsWith(".md", StringComparison.OrdinalIgnoreCase))
+            return false;
+        using var lines = File.ReadLines(path, Encoding.UTF8).GetEnumerator();
+        if (!lines.MoveNext() || lines.Current.Trim() != "---")
+            return false;
+        while (lines.MoveNext() && lines.Current.Trim() != "---")
+            if (DataSensitivity().Match(lines.Current) is { Success: true } m && Sensitive().IsMatch(m.Groups[1].Value))
+                return true;
+        return false;
+    }
+
+    [GeneratedRegex(@"^data-sensitivity\s*:(.*)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex DataSensitivity();
+
+    [GeneratedRegex(@"personnel|need[- ]to[- ]know|confidential|\bnda\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex Sensitive();
 
     private static void Copy(List<Found> files, string to, bool flat)
     {

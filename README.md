@@ -259,9 +259,21 @@ script of its own. Each step is one of these, every value a template (`{work}`, 
   days or months ago counts); **`after`**, dated after that date; **`after_latest = { files, pattern }`**, dated
   after the latest date the pattern's first group finds in the first 20 lines of those files (an earlier report's
   `weeks: 2026-11-09 to 2026-11-23`: "since the last output"), or after `after` if that's later; **`leave_newest`**,
-  the newest that many left out first (a weekly page is final once the next one is there).
-- **`earlier = { latest, to }`** (copy): also the latest that many of the dated files that `after` or `after_latest`
-  left out, into the folder `to`: the history before the new ones.
+  the newest that many left out first (a weekly page is final once the next one is there). **They all apply
+  together**: each is a lower bound, so the latest of them wins. `days = 42` with `after_latest` is "since the last
+  output, but never more than six weeks": a first run, with no output yet, takes six weeks, and a run after a gap
+  takes six weeks rather than everything since.
+- **`earlier = { latest, to }`** (copy): also the latest that many of the dated files the dates left out, into the
+  folder `to`: the history just before the new ones, with no gap between the two (needs `after`, `after_latest`,
+  `days` or `months`).
+- **`skip_marked = true`** (copy and gather; default `false`): a markdown file (`.md`) whose YAML frontmatter has a
+  `data-sensitivity:` line naming **personnel**, **need-to-know** (or `need to know`), **confidential** or **NDA**
+  (any case; NDA as a whole word) is left out, and each one left out is logged by its path, never its content. It fails
+  safe: `data-sensitivity: internal, no personnel content` is left out too. A file with no frontmatter (a first line
+  of `---`), or with no such line in it, is copied, as is any file that isn't markdown. Files are chosen by date
+  first, then the marked ones left out (`earlier` and `dates_to` too), so `if_none` applies when every file chosen was
+  marked. The right-hand kit's `kit-candidates pack` uses the same test, so a job that gives Claude a folder can keep
+  out what the owner marked as never to leave it.
 - **`dates_to`** (copy): a file to write `<first> to <last>` in (the dates of the first and last file copied), for a
   `{context.NAME}` in the frontmatter or a prompt. Kept outside the work folder, it lasts through a usage limit.
 - **`if_none`**: what finding nothing means: `"carry on"` (the default for a pattern or a list, and for `gather`, which
@@ -287,7 +299,7 @@ footer = "(Posts typed straight into Teams aren't here: only those drafted or po
 copy = "../comms/weekly-updates/whole-team/????-??-??.md"
 to = "{work}/weeks/new"
 leave_newest = 1
-after = "2026-11-02"
+days = 42                             # since the last report, at most six weeks
 after_latest = { files = "../reports/mining/*.md", pattern = '^weeks:\s*"?\d{4}-\d{2}-\d{2}\s+to\s+(\d{4}-\d{2}-\d{2})' }
 earlier = { latest = 8, to = "{work}/weeks/history" }
 dates_to = "%LOCALAPPDATA%/my-tools/mining/weeks.txt"
@@ -297,6 +309,7 @@ copy = ["projects/*.md", "inbox/*.md", "meetings/*/summaries/*.md"]
 from = ".."
 months = 6
 to = "{work}/known"
+skip_marked = true                    # not what's marked personnel, need-to-know, confidential or NDA
 
 # A deck emailed each month: kept in the folder, with a PDF for Claude (an attached PDF if there is one)
 [[job.prepare]]
