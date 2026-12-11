@@ -457,6 +457,93 @@ run = ["%LOCALAPPDATA%/Programs/md-inbox/md-inbox.exe", "--config", "md-inbox.to
 text = '''Finalise {input.summary} with these answers: {input.answers} ...'''
 ```
 
+### After-steps, the run's cost, variables in arguments, the whole item (0.12.0)
+
+- **`[[job.after]]`** runs a command once the output is written: after the each-steps, the `commit_changed` (or
+  `commit`) commit and the as-written copy, and before the `review` item. `run` is the command, run in the settings'
+  folder with the same placeholders as each-steps (an argument ending `?` is left out when anything in it is empty;
+  only the program is taken as a path), and **`{output}` is the output's full path**, so the command can read it.
+  `name` names it in the log and in `{error}` (default: the program's name; two need different names). Several run
+  in order. **One that exits non-zero, or can't be started, ends them**: the later ones aren't run, the output stays
+  as written (and committed), the `review` item is still added, then the `failed` item (`{error}` is `after step
+  publish exited 2: what it said (the 1 after it not run)`) and the job exits 1. The input is deleted all the same,
+  since a rerun would find the output there and do nothing: the after-step's own command is the rerun, so put it in
+  the `failed` item (`rerun = "my-tool publish --run {output}"`). After-steps aren't run with `--out`, when a reply
+  skips, or when there's nothing to do. What they change isn't committed by the job (they run after its commit).
+- **The run's cost.** Claude Code's JSON result (`--output-format json`) says what each turn cost; the job adds it up
+  over its turns, the turns that finished before a usage limit included (each turn's share is kept in the progress
+  file with its reply), logs it (`job check: the run: $0.70 (1 turn, 6 Claude turns, claude-sonnet-4-5)`) and gives
+  it as placeholders, for the receipt's frontmatter, a review item or an after-step:
+
+  | Placeholder | What |
+  |---|---|
+  | `{run.cost_usd}` | dollars, Claude Code's `total_cost_usd` summed (an estimate on a subscription seat), up to six decimals: `0.7012`; empty when no turn gave one |
+  | `{run.turns}` | the job's turns that finished (one, or one per `[[job.turn]]`) |
+  | `{run.claude_turns}` | Claude's own turns within them (`num_turns`: each tool call and answer) |
+  | `{run.model}` | the model that cost the most (`modelUsage`; Claude Code may use a small one on the side), else the `claude` arguments' `--model`; empty if neither |
+  | `{run.models}` | every model used, a list |
+  | `{run.input_tokens}`, `{run.output_tokens}`, `{run.cache_read_tokens}`, `{run.cache_creation_tokens}` | tokens, from `usage` |
+  | `{run.duration_ms}` | Claude's time, from `duration_ms` |
+  | `{run:json}` | all of the above as one JSON object, for a command's argument (not for frontmatter: the folder's readers don't take a map in braces) |
+
+  A receipt that records them, a line each (the line with `?` is left out when there's no cost):
+
+  ```toml
+  frontmatter = ["cost_usd: {run.cost_usd}?", "turns: {run.turns}", "claude_turns: {run.claude_turns}", "model: {run.model}?",
+                 "input_tokens: {run.input_tokens}", "output_tokens: {run.output_tokens}", "cache_read_tokens: {run.cache_read_tokens}",
+                 "cache_creation_tokens: {run.cache_creation_tokens}", "duration_ms: {run.duration_ms}"]
+  ```
+- **`%NAME%` in the `claude`, each-step and after-step arguments** is put in from the base settings' `[paths]` and the
+  environment (`"--add-dir", "%EA_LOCAL%/check/pack"`), as it is in path settings. Only `%NAME%` with a name it knows:
+  any other `%...%`, `$NAME` and `~` are left as they are, and it's done to the settings' text before placeholders
+  are filled, so nothing from a reply is ever expanded.
+- **`{item}`** in an each-step is the whole item, so **`{item:json}`** hands a command the item as Claude wrote it.
+
+A scheduled, read-only job that looks across the folder a few times a day, with its own tool doing every write:
+
+```toml
+[[job]]
+name = "check"
+prompt = "check/prompt.md"
+output = "%EA_LOCAL%/check/runs/{date:yyyy-MM-dd}-{input.slot}.md"      # the receipt, outside the folder
+work = ".."                                                             # the folder, read only
+claude = ["-p", "--output-format", "json", "--model", "sonnet", "--tools", "Read,Glob,Grep", "--restricted",
+          "--strict-mcp-config", "--permission-mode", "dontAsk", "--allowedTools", "Read,Glob,Grep",
+          "--add-dir", "%EA_LOCAL%/check/pack"]
+timeout_minutes = 15
+sections = ["NOTE", "DRAFTS?", "NOW?"]
+body = "NOTE"
+commit_changed = ["comms/replies/*.md"]                                 # only what the each-step wrote
+commit = "Reply drafts from the {input.slot} check"
+frontmatter = ["slot: {input.slot:json}", "cost_usd: {run.cost_usd}?", "turns: {run.turns}", "model: {run.model}?"]
+failed = { source = "check", type = "failed", title = "The {input.slot} check failed", error = "{error}", rerun = "my-tool publish --run {output}" }
+
+[[job.prepare]]                                                         # exit 3: nothing new, so Claude isn't asked
+run = ["%LOCALAPPDATA%/Programs/my-tool/my-tool.exe", "pack", "--slot", "{input.slot}"]
+nothing_to_do_exit = 3
+
+[[job.each]]
+name = "drafts"
+section = "DRAFTS"
+run = ["%LOCALAPPDATA%/Programs/my-tool/my-tool.exe", "apply", "--item", "{item:json}"]
+
+[[job.after]]
+name = "publish"
+run = ["%LOCALAPPDATA%/Programs/my-tool/my-tool.exe", "publish", "--run", "{output}"]
+
+[[job.schedule]]
+on = "weekdays"
+at = "10:30"
+input = { slot = "1030" }
+[[job.schedule]]
+on = "weekdays"
+at = "13:30"
+input = { slot = "1330" }
+```
+
+A laptop asleep through both slots gets each queued once on waking (its own input, named by when it fell due); a
+pack step that knows a slot is stale can say so with its nothing-to-do exit.
+
 ## The Python package
 
 On a subscription seat, everything you run shares one usage limit. A batch of background jobs

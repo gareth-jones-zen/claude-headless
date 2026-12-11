@@ -576,6 +576,11 @@ public static class Cli
             var turns = job.Turns.Count > 0 ? job.Turns : [new TurnSpec(job.Prompt, null, [])];
             var progressPath = Progress(work);
             var done = LoadProgress(progressPath, inputPath);
+            // What the run costs (0.12.0), over every turn that finished, a cut-off attempt's too: {run} and {run.*}.
+            var cost = new RunCost();
+            foreach (var turnDone in done)
+                cost.Add(turnDone.Cost ?? new JsonObject());
+            cost.Fill(values, job.Claude);
             if (prepareOnly && done.Count > 0)
                 throw new UsageException($"this input is part-way through ({done.Count} of {turns.Count} turns done, waiting to carry on): its work folder isn't prepared again");
             if (done.Count == 0)
@@ -628,11 +633,14 @@ public static class Cli
                 var text = (result["result"]?.ToString() ?? "").Trim();
                 var session = result["session_id"]?.ToString() ?? (n > 0 ? (string)values["turn.1.session"]! : "");
                 (values[$"turn.{n + 1}"], values[$"turn.{n + 1}.session"]) = (text, session);
-                done.Add((session, text));
+                done.Add((session, text, RunCost.Slice(result)));
+                cost.Add(result);
+                cost.Fill(values, job.Claude);
                 if (turns.Count > 1)
                     SaveProgress(progressPath, inputPath, done);
                 log($"job {job.Name}: turn {n + 1} of {turns.Count} done" + (result["total_cost_usd"] is JsonValue c ? $" (${c.GetValue<double>():0.00})" : ""));
             }
+            log($"job {job.Name}: the run: {cost.Describe(job.Claude)}");
             reply = done[^1].Reply;
 
             // "Not one for me": a SKIP: section (named by `skip`) means no output, and a `skipped` item saying why.
@@ -770,7 +778,11 @@ public static class Cli
         File.WriteAllText(target, string.Join("\n", lines) + "\n", new UTF8Encoding(false));
         log($"job {job.Name}: {(job.CommitChanged.Count > 0 ? "wrote the receipt" : "drafted")} {Shown(target)}");
         if (outFile is not null)
+        {
+            if (job.After.Count > 0)
+                log($"job {job.Name}: after-steps not run (--out)");
             return 0;
+        }
         if (tablePath is not null && tableText is not null)
             File.WriteAllText(tablePath, tableText, new UTF8Encoding(false));
 
@@ -807,11 +819,56 @@ public static class Cli
                 log($"  couldn't keep the as-written copy: {error.Message}");
             }
         }
+        // The after-steps (0.12.0): with the output written and committed. One that fails raises the failed item once
+        // the rest is done; the output stays as written, and the input goes (a rerun would find the output there).
+        var afterFailed = job.After.Count > 0 ? RunAfter(job, settings, target, Shown(target), Value, host, log) : null;
         AddItem(settings, job.Review, Value);
         if (job.Notify is { } notify)
             host.Notify(Jobs.Fill(notify.Title, Value, single: true)!, [Jobs.Fill(notify.Text, Value)!]);
         Finish(job, inputPath, work, snapshot);
-        return 0;
+        return afterFailed is null ? 0 : Failed(settings, job, Value, values, afterFailed, log, host);
+    }
+
+    /// <summary>The [[job.after]] steps (0.12.0), in order, each run in the settings' folder with the job's placeholders
+    /// and {output} the output's full path (only the program is taken as a path, as for each-steps). The first that
+    /// exits non-zero, or can't be started, ends them: why, for the failed item; null when they all ran.</summary>
+    private static string? RunAfter(JobKind job, JobsConfig settings, string target, string shown, Func<string, object?> value, CliHost host,
+        Action<string> log)
+    {
+        object? AfterValue(string name) => name == "output" ? target : value(name);
+        for (var i = 0; i < job.After.Count; i++)
+        {
+            var after = job.After[i];
+            var argv = after.Run.Select(a => Jobs.Fill(a, AfterValue, single: true)).OfType<string>().ToList();
+            string? why = null;
+            if (argv.Count == 0)
+                why = $"after step {after.Name} has no command (its program came out empty)";
+            else
+            {
+                if (argv[0].Contains('/') || argv[0].Contains('\\'))
+                    argv[0] = settings.Resolve(argv[0]);
+                try
+                {
+                    var (exit, output) = host.RunStep(argv, settings.Dir);
+                    var said = PyStr.Head(output.Trim().Replace("\r\n", " ").Replace('\n', ' '), 300);
+                    if (exit == 0)
+                    {
+                        log($"job {job.Name}: after: {after.Name} done{(said.Length > 0 ? $": {said}" : "")}");
+                        continue;
+                    }
+                    why = $"after step {after.Name} exited {exit}{(said.Length > 0 ? $": {said}" : "")}";
+                }
+                catch (Exception error) when (error is System.ComponentModel.Win32Exception or IOException or InvalidOperationException or TimeoutException)
+                {
+                    why = $"after step {after.Name} couldn't run: {error.Message}";
+                }
+            }
+            if (i + 1 < job.After.Count)
+                why += $" (the {job.After.Count - i - 1} after it not run)";
+            log($"job {job.Name}: {why}; {shown} stays as written");
+            return why;
+        }
+        return null;
     }
 
     /// <summary>A review item from its template, unless its only_if comes out empty (0.6.0).</summary>
@@ -852,7 +909,8 @@ public static class Cli
                 failed.Add($"{PyStr.Head(line, 120)} (not a JSON object)");
             foreach (var item in items)
             {
-                object? ItemValue(string name) => name.StartsWith("item.", StringComparison.Ordinal) ? Jobs.ItemField(item, name[5..]) : value(name);
+                object? ItemValue(string name) => name == "item" ? item   // the whole item, as {item:json} (0.12.0)
+                    : name.StartsWith("item.", StringComparison.Ordinal) ? Jobs.ItemField(item, name[5..]) : value(name);
                 var label = each.Label is not null && Jobs.Fill(each.Label, ItemValue, single: true) is { Length: > 0 } l ? l : item.ToJsonString();
                 var argv = each.Run.Select(a => Jobs.Fill(a, ItemValue, single: true)).OfType<string>().ToList();
                 if (argv.Count == 0)
@@ -957,13 +1015,14 @@ public static class Cli
         }
     }
 
-    private static List<(string Session, string Reply)> LoadProgress(string path, string input)
+    private static List<(string Session, string Reply, JsonObject? Cost)> LoadProgress(string path, string input)
     {
         try
         {
             if (File.Exists(path) && JsonNode.Parse(File.ReadAllText(path, Encoding.UTF8)) is JsonObject p && p["input"]?.ToString() == input
                 && p["turns"] is JsonArray turns)
-                return turns.OfType<JsonObject>().Select(t => (t["session"]?.ToString() ?? "", t["reply"]?.ToString() ?? "")).ToList();
+                return turns.OfType<JsonObject>().Select(t => (t["session"]?.ToString() ?? "", t["reply"]?.ToString() ?? "",
+                    t["cost"]?.DeepClone() as JsonObject)).ToList();
         }
         catch (Exception error) when (error is IOException or JsonException)
         {
@@ -971,11 +1030,11 @@ public static class Cli
         return [];
     }
 
-    private static void SaveProgress(string path, string input, List<(string Session, string Reply)> done)
+    private static void SaveProgress(string path, string input, List<(string Session, string Reply, JsonObject? Cost)> done)
     {
         var turns = new JsonArray();
-        foreach (var (session, reply) in done)
-            turns.Add((JsonNode)new JsonObject { ["session"] = session, ["reply"] = reply });
+        foreach (var (session, reply, cost) in done)
+            turns.Add((JsonNode)new JsonObject { ["session"] = session, ["reply"] = reply, ["cost"] = cost?.DeepClone() });
         File.WriteAllText(path, new JsonObject { ["input"] = input, ["turns"] = turns }.ToJsonString(), new UTF8Encoding(false));
     }
 

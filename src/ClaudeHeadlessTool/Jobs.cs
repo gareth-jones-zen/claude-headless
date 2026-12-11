@@ -42,6 +42,11 @@ public sealed record TableSpec(string File, int Turn, Regex Block);
 /// item in {NAME.applied} and {NAME.failed} (default: its line).</summary>
 public sealed record EachSpec(string Name, string Section, IReadOnlyList<string> Run, Regex? AppliedIf, string? Label);
 
+/// <summary>A command run after the output is written (0.12.0): after the each-steps, the commit and the as-written copy,
+/// with the same placeholders (and {output} the output's full path). One that fails (a non-zero exit, or it can't be
+/// started) raises the job's failed item, and the later ones aren't run; the output it follows is never undone.</summary>
+public sealed record AfterSpec(string Name, IReadOnlyList<string> Run);
+
 /// <summary>One [[job]] kind: take an input, give it to Claude with a prompt, check the reply, put the output here.</summary>
 public sealed class JobKind
 {
@@ -78,6 +83,7 @@ public sealed class JobKind
     public ReviewTemplate? Skipped { get; init; }
     public IReadOnlyList<ScheduleSpec> Schedules { get; init; } = [];               // when run-queue starts it by itself (0.4.0)
     public IReadOnlyList<EachSpec> Each { get; init; } = [];                        // a reply's items applied through a command (0.6.0)
+    public IReadOnlyList<AfterSpec> After { get; init; } = [];                      // commands run after the output is written (0.12.0)
 
     /// <summary>A job that edits files where they are (0.6.0): the repository paths (globs) that the files Claude and the
     /// each-steps change may be in. What changed in them during the run is committed, and nothing else; the output is
@@ -183,6 +189,9 @@ public sealed class JobsConfig
             return PyPath.Absolute(PyPath.IsAbsolute(expanded) ? expanded : System.IO.Path.Join(dir, expanded));
         }
         UsageException Bad(string where, string what) => new($"{full}: {where} {what}.");
+        // %NAME% in a command's arguments as the settings write them (claude, each and after: 0.12.0), from the base's
+        // [paths] and the environment, before any placeholder is filled, so a reply's text is never expanded.
+        List<string> Vars(List<string> args) => args.Select(a => Jobs.ExpandVariables(a, vars)).ToList();
         string Text(TomlTable t, string key, string where, string? fallback = null) =>
             t.TryGetValue(key, out var v) ? v is string { Length: > 0 } s ? s : throw Bad(where, $"{key} should be text, and not empty")
                 : fallback ?? throw Bad(where, $"needs {key}");
@@ -232,7 +241,7 @@ public sealed class JobsConfig
                 string[] keys = ["name", "prompt", "context", "values", "date", "output", "work", "claude", "timeout_minutes", "sections",
                     "body", "must_match", "empty_items", "replace", "frontmatter", "marker", "commit", "commit_body", "review", "failed", "delete_input",
                     "turn", "extract", "prepare", "fresh_work", "body_template", "table", "commit_also", "notify", "skip", "skipped", "schedule",
-                    "each", "commit_changed", "preamble"];
+                    "each", "commit_changed", "preamble", "after"];
                 foreach (var key in t.Keys)
                     if (!keys.Contains(key))
                         throw Bad(where, $"has an unknown setting '{key}'");
@@ -303,7 +312,7 @@ public sealed class JobsConfig
                     foreach (var key in et.Keys)
                         if (key is not ("name" or "section" or "run" or "applied_if" or "label"))
                             throw Bad(where, $"[[job.each]] has an unknown setting '{key}' (known: name, section, run, applied_if, label)");
-                    var spec = new EachSpec(Text(et, "name", where), Text(et, "section", where), Texts(et, "run", where), Rx(et, "applied_if"),
+                    var spec = new EachSpec(Text(et, "name", where), Text(et, "section", where), Vars(Texts(et, "run", where)), Rx(et, "applied_if"),
                         et.TryGetValue("label", out _) ? Text(et, "label", where) : null);
                     if (spec.Run.Count == 0)
                         throw Bad(where, $"[[job.each]] {spec.Name} needs run, a command");
@@ -314,6 +323,20 @@ public sealed class JobsConfig
                     if (each.Any(e => e.Name == spec.Name))
                         throw Bad(where, $"has two [[job.each]] called {spec.Name}");
                     each.Add(spec);
+                }
+                var after = new List<AfterSpec>();
+                foreach (var at in Tables("after"))
+                {
+                    foreach (var key in at.Keys)
+                        if (key is not ("name" or "run"))
+                            throw Bad(where, $"[[job.after]] has an unknown setting '{key}' (known: run, name)");
+                    var run = Vars(Texts(at, "run", where));
+                    if (run.Count == 0)
+                        throw Bad(where, "[[job.after]] needs run, a command");
+                    var afterName = at.TryGetValue("name", out _) ? Text(at, "name", where) : System.IO.Path.GetFileNameWithoutExtension(run[0]);
+                    if (after.Any(a => a.Name == afterName))
+                        throw Bad(where, $"has two [[job.after]] called {afterName} (give each a name)");
+                    after.Add(new AfterSpec(afterName, run));
                 }
                 var commitChanged = Texts(t, "commit_changed", where);
                 if (commitChanged.Count > 0 && !t.ContainsKey("commit"))
@@ -342,7 +365,7 @@ public sealed class JobsConfig
                     Date = date,
                     Output = Text(t, "output", where),
                     Work = Text(t, "work", where),
-                    Claude = Texts(t, "claude", where) is { Count: > 0 } c ? c : ["-p", "--output-format", "json"],
+                    Claude = Texts(t, "claude", where) is { Count: > 0 } c ? Vars(c) : ["-p", "--output-format", "json"],
                     TimeoutMinutes = t.TryGetValue("timeout_minutes", out var tm) ? tm is long m && m is >= 1 and <= 240 ? (int)m : throw Bad(where, "timeout_minutes should be 1 to 240") : 15,
                     Sections = sections,
                     Body = body,
@@ -360,6 +383,7 @@ public sealed class JobsConfig
                     Skipped = Review(t, "skipped", where),
                     Schedules = schedules,
                     Each = each,
+                    After = after,
                     CommitChanged = commitChanged,
                     Preamble = t.TryGetValue("preamble", out var jp)
                         ? Preamble(jp, () => Bad(where, "preamble should be true (the default), false (none) or text (instead of the default)"))
@@ -521,6 +545,14 @@ public static partial class Jobs
         JsonArray a when a.All(x => x is JsonValue xv && xv.TryGetValue<string>(out _)) => a.Select(x => x!.GetValue<string>()).ToList(),
         var node => node,
     };
+
+    /// <summary>%NAME% (0.12.0): each variable the settings know (the base's [paths], then the environment) put in, and
+    /// any other %...% left as it is. Only %NAME%, not $NAME or ~, so an argument's other text (JSON, a price) is safe.</summary>
+    public static string ExpandVariables(string text, Func<string, string?> env) =>
+        text.Contains('%') ? Variable().Replace(text, m => env(m.Groups[1].Value) is { Length: > 0 } value ? value : m.Value) : text;
+
+    [GeneratedRegex("%([A-Za-z_][A-Za-z0-9_-]*)%", RegexOptions.CultureInvariant)]
+    private static partial Regex Variable();
 
     /// <summary>A repository path glob (0.6.0) as a pattern: ** any folders (or none), * anything but a slash, ? one
     /// character but a slash; matched without regard to case, with forward slashes.</summary>
