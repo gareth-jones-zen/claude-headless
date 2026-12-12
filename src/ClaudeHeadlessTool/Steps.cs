@@ -83,7 +83,7 @@ public static partial class Steps
 
     private static readonly Dictionary<string, string[]> Allowed = new(StringComparer.Ordinal)
     {
-        ["run"] = ["run", "nothing_to_do_exit"],
+        ["run"] = ["run", "nothing_to_do_exit", "to"],
         ["copy"] = ["copy", "to", "from", "except", "flat", "if_none", "skip_marked", .. Dating],
         ["gather"] = ["gather", "to", "from", "except", "empty", "footer", "if_none", "skip_marked", "days", "months", "after", "after_latest", "leave_newest"],
         ["links"] = ["links", "to", "empty"],
@@ -127,6 +127,7 @@ public static partial class Steps
             return new PrepareStep(StepKind.Run)
             {
                 Run = run,
+                To = Optional("to"),   // 0.14.0: what it prints on its standard output, saved there
                 NothingToDoExit = p.TryGetValue("nothing_to_do_exit", out var nx) ? nx is long nl && nl is >= 1 and <= 255 ? (int)nl
                     : throw bad("nothing_to_do_exit should be an exit code, 1 to 255") : null,
             };

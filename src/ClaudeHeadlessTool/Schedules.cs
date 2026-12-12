@@ -197,9 +197,9 @@ public static class Schedules
     /// <summary>run-queue's check: for each recorded settings file (and `extra`, the --config given, if any), each
     /// schedule that has fallen due since it last started its job is queued once (however many times it fell due
     /// meanwhile), with an input {"received": when it was due, "queued": now, "schedule": "first Wednesday 07:30",
-    /// plus its input fields}. Returns how many jobs it queued. A settings file it can't read is logged and skipped.</summary>
+    /// plus its input fields}, at its place on the queue (0.14.0: the job's priority). Returns how many jobs it queued. A settings file it can't read is logged and skipped.</summary>
     public static int Check(string home, string? extra, DateTime now, Func<string, string?> env, Func<string> exe,
-        Func<IEnumerable<string>, string, bool> queue, Action<string> log)
+        Func<IEnumerable<string>, string, QueuePlace, bool> queue, Action<string> log)
     {
         using var held = Locks.Exclusive(LockName(home), 60, "schedule check");
         var state = Read(home, strict: true);
@@ -243,7 +243,8 @@ public static class Schedules
                     Directory.CreateDirectory(folder);
                     var path = Path.Combine(folder, $"{job.Name}-{due:yyyyMMdd-HHmm}.json");
                     File.WriteAllText(path, input.ToJsonString(), new UTF8Encoding(false));
-                    queue([exe(), "--config", settings.Path, "job", job.Name, "--input", path], settings.Dir);
+                    queue([exe(), "--config", settings.Path, "job", job.Name, "--input", path], settings.Dir,
+                        Queueing.For(job, input, what => log($"schedule: job {job.Name}: {what}")));
                     state.Last[key] = Iso(now);
                     changed = true;
                     queued++;

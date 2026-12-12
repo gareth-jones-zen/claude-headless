@@ -19,8 +19,9 @@ claude-headless --config FILE autostart on
 claude-headless --config FILE schedule on|off|status
                                   whether run-queue starts this settings file's scheduled jobs
 claude-headless --config FILE job KIND --input FILE [--out FILE] [--force] [--prepare-only] [--by auto|hand]
-claude-headless --config FILE queue KIND --input FILE [--now]
-                                  put a job on the queue for the runner (0.6.0); --now starts the runner
+claude-headless --config FILE queue KIND --input FILE [--now] [--force]
+                                  put a job on the queue for the runner (0.6.0), at its place (0.14.0); --now
+                                  starts the runner; --force queues a run that replaces its output (0.14.0)
 claude-headless --config FILE sign-in
                                   sign in to Microsoft 365 for the pdf prepare step (0.10.0)
 claude-headless capabilities      what this version honours, one line: "pause" (0.13.0)
@@ -248,7 +249,7 @@ script of its own. Each step is one of these, every value a template (`{work}`, 
 | `links` + `to` | Every link in an input field (`links = "body"`), a line each, `- <link>`, in the order they appear, each once, trailing `. , ; : ! ?` taken off; a Microsoft Defender Safe Link unwrapped to its real address (`   (was a Safe Link)` after it), and one that can't be unwrapped left out. `empty` when there are none (default `(no links)`). background-tools-lib's `SafeLinks` |
 | `attachment` + `to` | The input's attachment whose name matches (`attachment = "*.pptx"`, any case), copied to `to`: the first, or with `pick = "largest"` the largest. The input's `attachments` are mail-triage's: `[{name, path, size}]`, saved beside the email |
 | `pdf` + `to` | A PDF of a file: a PDF is copied as it is; an Office file is uploaded to the signed-in person's OneDrive (folder `PDF conversions (temporary)`), fetched back as Graph's PDF (`?format=pdf`) and deleted there (background-tools-lib's `OfficePdf`). Not PowerPoint over COM, which is fragile in a scheduled task. `unless_exists = true` leaves a `to` that's already there (an attached PDF an earlier step kept) |
-| `run` | A command, run in the settings' folder (0.3.0); `nothing_to_do_exit` (0.4.0, below) |
+| `run` | A command, run in the settings' folder (0.3.0); `nothing_to_do_exit` (0.4.0, below); `to` (0.14.0): what it prints on its standard output saved in that file, for a read-only tool's answer (`calendar-report ... --format json`, `md-inbox list --json`) |
 
 **Choosing files for `copy` and `gather`:**
 
@@ -598,6 +599,81 @@ need_to_know = "shareable"              # the guard's terms in the prompt: summa
 `claude-headless capabilities` prints `pause`, for `right-hand pause status` (not `outbound-guard`: no text is sent
 from here).
 
+### The queue's order, picks, and a job that does a task (0.14.0)
+
+**`priority` on a job** says where it goes on the queue: **higher runs sooner**, 0 by default, -1000 to 1000. Among
+jobs of the same priority, **`wanted_by`** (a template, usually `"{input.wanted_by}"`) puts an earlier date first and
+a job with a date before one without; then the oldest first. The date is read as `2026-12-14` (or an ISO time), or
+`Mon 14 Dec 2026`, `14 Dec 2026`, `14 December 2026`; anything else is no date, said on the error output (`wanted_by
+'when you can' isn't a date: queued without one`), and queued all the same.
+
+- **The order is the queue file's.** A job from a settings file (by `queue`, by a schedule, or put back after a usage
+  limit) is written with its place (`"priority"`, `"wanted_by"`) just before the first such job it comes before, else
+  at the end. Every runner takes the first job, so the order holds whichever runner works the queue (this one,
+  meeting-summaries', the Python package's), and they keep the place on the jobs they leave.
+- **Jobs other tools queue have no place and are never overtaken by comparison:** they stay where they were put.
+  meeting-preps' updates go to the front (a meeting to beat), so they still run first; a job another tool adds at the
+  end keeps its turn behind the jobs ahead of it.
+- `queue` says the place: `Queued task-research for C:\...\x.json (priority -10, wanted by Mon 14 Dec 2026).`
+
+**`queue ... --force`** queues the job with `--force`, so it runs although its output is there and replaces it: a
+rerun that carries an earlier result on (git keeps the old one). The same job queued with and without `--force` is two
+jobs.
+
+**`pick`** lets the input choose among values the settings give, as `{pick.NAME}`: the **only placeholder filled in
+the `claude` arguments**, so an input chooses, say, whether a job may search the web, and never writes an argument
+itself. `by` (a template) is filled and trimmed, and matched against the keys of `values` (any case); no match is
+`otherwise`, or with none, the job fails before anything is prepared (the `failed` item, the input kept). Any other
+braces in the `claude` arguments are left as they are. `{pick.NAME}` works in every other template too.
+
+**`unless`** in a `review`, `skipped` or `failed` table is the reverse of `only_if`: the item is added only when the
+template comes out empty (`unless = "{QUESTIONS}"`: a "check it" item only when the reply asked nothing).
+
+**`{after.NAME}`** is what a `[[job.after]]` step said (its standard output, or its error output when there is any),
+for the review item: a tool that checks the output and moves its list item can say what it found on the item.
+
+**A run step's `to`** keeps what the command printed in a file (made with its folder; written only when the command
+exits 0), for a job that gives Claude a read-only tool's answer without a script of its own. Its error output, when
+there is any, is what a failure says. `nothing_to_do_exit` works as for any run step.
+
+A task the owner hands over, run read-only in the folder, landing as a committed draft: its kind's own job, the web
+picked by the input (with no web unless the input says so), questions sending it back rather than to "check it":
+
+```toml
+[[job]]
+name = "task-research"
+priority = -10                                   # behind scheduled jobs (0) and prep updates
+wanted_by = "{input.wanted_by}"
+pick = { tools = { by = "{input.web}", values = { true = "Read,Glob,Grep,WebSearch,WebFetch" }, otherwise = "Read,Glob,Grep" } }
+prompt = "tasks/research.md"
+output = "../assistant/tasks/{input.name}.md"   # the input file is named after the task
+work = ".."
+need_to_know = "summary"
+claude = ["-p", "--output-format", "json", "--model", "opus", "--tools", "{pick.tools}", "--allowedTools", "{pick.tools}",
+          "--restricted", "--strict-mcp-config", "--permission-mode", "dontAsk", "--max-turns", "60",
+          "--add-dir", "%EA_LOCAL%/my-tasks/pack/research"]
+timeout_minutes = 60
+sections = ["RESULT", "SOURCES", "QUESTIONS?", "DONE?", "NOT DONE?", "CHECK?"]
+body = "RESULT"
+skip = "SKIP"
+frontmatter = ["status: draft", "task: {input.task:json}", "kind: research", "sources: {SOURCES:json}",
+               "data-sensitivity: {input.data_sensitivity}?", "questions: {QUESTIONS:json}", "done: {DONE:json}",
+               "not-done: {NOT DONE:json}", "check: {CHECK:json}"]
+marker = "[DRAFT]"
+commit = "Task {input.name}: research [DRAFT]"
+review = { source = "tasks", type = "check", title = "Check: {input.headline}", file = "{output}", checks = "{after.landed}?", unless = "{QUESTIONS}" }
+skipped = { source = "tasks", type = "skipped", title = "Not run: {input.headline}", reason = "{SKIP}" }
+failed = { source = "tasks", type = "failed", title = "Failed: {input.headline}", error = "{error}" }
+
+[[job.prepare]]
+run = ["%LOCALAPPDATA%/Programs/md-inbox/md-inbox.exe", "--config", "md-inbox.toml", "list", "--json"]
+to = "%EA_LOCAL%/my-tasks/pack/research/inbox.json"
+
+[[job.after]]
+name = "landed"
+run = ["%LOCALAPPDATA%/Programs/my-tasks/my-tasks.exe", "landed", "--output", "{output}"]
+```
+
 ## The Python package
 
 On a subscription seat, everything you run shares one usage limit. A batch of background jobs
@@ -632,7 +708,7 @@ the runner lock and the log.
 - **The limit is read from whichever shape it comes in**: text on stderr ("You've hit your session limit · resets 7pm (Europe/London)"), a JSON result with `is_error`, or an API 429. The reset time is read from the message; if it can't be, an hour from now.
 - **Once a limit is known, later runs don't start** until it has passed (plus five minutes), so a batch queues straight away instead of failing job by job.
 - **One notification per limit:** `queue.retry()` returns True only the first time a limit is seen.
-- **Jobs run one at a time** after the reset, in order. `queue.add(..., front=True)` puts a job with a deadline first. The same job is never queued twice.
+- **Jobs run one at a time** after the reset, in order. `queue.add(..., front=True)` puts a job with a deadline first. The same job is never queued twice. The exe's jobs are placed by their priority (above); the Python package adds at the end or the front, and keeps their places.
 - **Something has to run the queue.** A tool that runs all day can call `queue.run()` (it returns at once if another runner holds the queue). Otherwise `claude-headless autostart on` runs it every 15 minutes and at logon. Without either, queued jobs wait for the next time you run `claude-headless run-queue`.
 - **An auto-update briefly removes npm's `claude` shim**, which once killed a run mid-batch, so the executable is waited for, and each run turns the auto-updater off for itself.
 

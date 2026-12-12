@@ -37,6 +37,14 @@ public sealed class CliHost
         return (done.ExitCode, (done.StandardError.Trim().Length > 0 ? done.StandardError : done.StandardOutput).Trim());
     };
 
+    /// <summary>Runs a prepare step's command whose standard output is kept (a run step with `to`, 0.14.0): (exit code,
+    /// standard output, error output). Tests give a fake.</summary>
+    public Func<IReadOnlyList<string>, string, (int Exit, string Out, string Err)> Capture { get; init; } = (argv, cwd) =>
+    {
+        var done = Shell.Run(argv[0], argv.Skip(1), TimeSpan.FromMinutes(10), workingDirectory: cwd, utf8: true);
+        return (done.ExitCode, done.StandardOutput, done.StandardError);
+    };
+
     /// <summary>Makes the `pdf` step's PDFs (0.10.0): background-tools-lib's OfficePdf through the shared sign-in, never a
     /// browser. Tests give a fake.</summary>
     public Func<JobsConfig, Action<string>, IPdfMaker> Pdf { get; init; } = (settings, log) => new GraphPdf(settings, log);
@@ -104,6 +112,7 @@ public static class Cli
         "    claude-headless --config FILE queue KIND --input FILE\n" +
         "                                    put a job from the settings on the queue, for the queue runner\n" +
         "        --now                       and start the runner now, rather than at the queue task's next run\n" +
+        "        --force                     run it even if its output is there already (a rerun that replaces it)\n" +
         "    claude-headless --config FILE sign-in\n" +
         "                                    sign in to Microsoft 365 for the pdf prepare step (graph_scope), a browser\n" +
         "                                    if needed; the other tools' sign-in is shared\n" +
@@ -172,7 +181,7 @@ public static class Cli
                     }
                 }
                 Settle.Run(() => Schedules.Check(host.Queue.Home, config is null ? null : Path.GetFullPath(config), host.Now(), host.Env,
-                    host.ScheduledExe, (argv, cwd) => host.Queue.Add(argv, cwd), log), log, new SettleOptions
+                    host.ScheduledExe, (argv, cwd, place) => Queueing.Add(host.Queue, argv, cwd, place), log), log, new SettleOptions
                 {
                     What = "schedule check", Window = window, Settling = host.Settling, Delay = host.Delay,
                 });
@@ -383,19 +392,23 @@ public static class Cli
         };
     }
 
-    /// <summary>queue KIND --input FILE [--now] (0.6.0): put a job on the queue, as the windowless exe with this settings
-    /// file, for the queue runner (the queue task, or --now: a runner started at once). The same job twice is queued once.
+    /// <summary>queue KIND --input FILE [--now] [--force] (0.6.0): put a job on the queue, as the windowless exe with this
+    /// settings file, for the queue runner (the queue task, or --now: a runner started at once), at its place (0.14.0:
+    /// its priority, then the input's wanted-by date, then oldest). --force (0.14.0) queues it to run even if its output is
+    /// there. The same job twice is queued once.
     /// For a program (a web page, say) that wants a job run without waiting for it or holding a window open.</summary>
     private static int QueueJob(List<string> args, string? config, CliHost host)
     {
         string? kind = null, input = null;
-        var now = false;
+        bool now = false, force = false;
         for (var i = 0; i < args.Count; i++)
         {
             if (args[i] == "--input" && i + 1 < args.Count)
                 input = args[++i];
             else if (args[i] == "--now")
                 now = true;
+            else if (args[i] == "--force")
+                force = true;
             else if (kind is null && !args[i].StartsWith('-'))
                 kind = args[i];
             else
@@ -406,13 +419,32 @@ public static class Cli
         try
         {
             var settings = JobsConfig.Load(config, host.Env);
-            if (!settings.Kinds.ContainsKey(kind))
+            if (!settings.Kinds.TryGetValue(kind, out var job))
                 throw new UsageException($"No job called '{kind}' in {settings.Path} (there are: {string.Join(", ", settings.Kinds.Keys)}).");
             var full = Path.GetFullPath(input);
             if (!File.Exists(full))
                 throw new UsageException($"No input at {full}.");
-            var added = host.Queue.Add([host.ScheduledExe(), "--config", settings.Path, "job", kind, "--input", full], settings.Dir);
-            host.Out.WriteLine(added ? $"Queued {kind} for {full}." : $"{kind} for {full} is queued already.");
+            // Its place (0.14.0): the job's priority, and the date the input says it's wanted by, if the job reads one.
+            JsonObject? read = null;
+            if (job.WantedBy is not null)
+            {
+                try
+                {
+                    read = JsonNode.Parse(File.ReadAllText(full, Encoding.UTF8)) as JsonObject;
+                }
+                catch (JsonException)
+                {
+                }
+                if (read is null)
+                    throw new UsageException($"{full} isn't a JSON object.");
+            }
+            var place = Queueing.For(job, read, what => host.Err.WriteLine($"{kind}: {what}."));
+            List<string> argv = [host.ScheduledExe(), "--config", settings.Path, "job", kind, "--input", full];
+            if (force)
+                argv.Add("--force");   // 0.14.0: run it even though its output is there (a rerun that replaces it)
+            var added = Queueing.Add(host.Queue, argv, settings.Dir, place);
+            var where = place.Describe() is { Length: > 0 } d ? $" ({d})" : "";
+            host.Out.WriteLine(added ? $"Queued {kind} for {full}{where}." : $"{kind} for {full} is queued already.");
             if (now && StartRunner(host, kind))
                 host.Out.WriteLine(host.Queue.LimitUntil() is { } until
                     ? $"The usage limit is in force until {until.ToLocalTime():HH:mm}: it runs after that."
@@ -604,6 +636,25 @@ public static class Cli
         if (door is not null && Held(false, null) is { } heldAtStart)
             return heldAtStart;
 
+        // The picks (0.14.0): each chosen by the input from the settings' own values, as {pick.NAME}; the only placeholder
+        // filled in the claude arguments, so the input chooses among what the settings allow and never writes an argument.
+        var picked = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var pick in job.Picks.Values)
+        {
+            var given = (Jobs.Fill(pick.By, Value, single: true) ?? "").Trim();
+            if (pick.Choose(given) is not { } chosen)
+            {
+                var why = $"pick {pick.Name}: '{PyStr.Head(given, 60)}' isn't one of {string.Join(", ", pick.Values.Keys)}, and there's no otherwise";
+                if (!prepareOnly)
+                    return Failed(settings, job, Value, values, why, log, host, Safe);
+                host.Err.WriteLine(Safe($"couldn't prepare the job: {why}"));   // a try: no item
+                return 1;
+            }
+            picked[pick.Name] = chosen;
+            values[$"pick.{pick.Name}"] = chosen;
+        }
+        var claude = Jobs.FillPicks(job.Claude, picked);
+
         var work = Path1(job.Work);
         values["work"] = work;
         string reply;
@@ -643,7 +694,7 @@ public static class Cli
             var cost = new RunCost();
             foreach (var turnDone in done)
                 cost.Add(turnDone.Cost ?? new JsonObject());
-            cost.Fill(values, job.Claude);
+            cost.Fill(values, claude);
             if (prepareOnly && done.Count > 0)
                 throw new UsageException($"this input is part-way through ({done.Count} of {turns.Count} turns done, waiting to carry on): its work folder isn't prepared again");
             if (done.Count == 0)
@@ -681,7 +732,7 @@ public static class Cli
                 var prompt = Jobs.Fill(template, Value)!;
                 foreach (var (from, to) in turn.Replace)
                     prompt = prompt.Replace(from, Jobs.Fill(to, Value), StringComparison.Ordinal);
-                var command = n == 0 ? job.Claude : [.. job.Claude, "--resume", (string)values["turn.1.session"]!];
+                var command = n == 0 ? claude : [.. claude, "--resume", (string)values["turn.1.session"]!];
                 JsonObject result;
                 try
                 {
@@ -689,6 +740,8 @@ public static class Cli
                 }
                 catch (LimitReachedException limit)
                 {
+                    // Back at its place (0.14.0), then the limit recorded (Retry finds it queued and doesn't add it twice).
+                    Queueing.Add(host.Queue, host.Self(), Environment.CurrentDirectory, Queueing.For(job, input));
                     host.Queue.Retry(host.Self(), Environment.CurrentDirectory, limit.Reset);
                     log($"job {job.Name}: usage limit{(turns.Count > 1 ? $" at turn {n + 1}" : "")}, queued again for after {limit.Reset.ToLocalTime():HH:mm}");
                     return 0;
@@ -698,12 +751,12 @@ public static class Cli
                 (values[$"turn.{n + 1}"], values[$"turn.{n + 1}.session"]) = (text, session);
                 done.Add((session, text, RunCost.Slice(result)));
                 cost.Add(result);
-                cost.Fill(values, job.Claude);
+                cost.Fill(values, claude);
                 if (turns.Count > 1)
                     SaveProgress(progressPath, inputPath, done);
                 log($"job {job.Name}: turn {n + 1} of {turns.Count} done" + (result["total_cost_usd"] is JsonValue c ? $" (${c.GetValue<double>():0.00})" : ""));
             }
-            log($"job {job.Name}: the run: {cost.Describe(job.Claude)}");
+            log($"job {job.Name}: the run: {cost.Describe(claude)}");
             reply = done[^1].Reply;
 
             // "Not one for me": a SKIP: section (named by `skip`) means no output, and a `skipped` item saying why.
@@ -887,7 +940,7 @@ public static class Cli
         }
         // The after-steps (0.12.0): with the output written and committed. One that fails raises the failed item once
         // the rest is done; the output stays as written, and the input goes (a rerun would find the output there).
-        var afterFailed = job.After.Count > 0 ? RunAfter(job, settings, target, Shown(target), Value, host, log) : null;
+        var afterFailed = job.After.Count > 0 ? RunAfter(job, settings, target, Shown(target), Value, values, host, log) : null;
         AddItem(settings, job.Review, Value, Safe);
         if (job.Notify is { } notify)
             host.Notify(Safe(Jobs.Fill(notify.Title, Value, single: true)!), [Safe(Jobs.Fill(notify.Text, Value)!)]);
@@ -896,10 +949,11 @@ public static class Cli
     }
 
     /// <summary>The [[job.after]] steps (0.12.0), in order, each run in the settings' folder with the job's placeholders
-    /// and {output} the output's full path (only the program is taken as a path, as for each-steps). The first that
-    /// exits non-zero, or can't be started, ends them: why, for the failed item; null when they all ran.</summary>
-    private static string? RunAfter(JobKind job, JobsConfig settings, string target, string shown, Func<string, object?> value, CliHost host,
-        Action<string> log)
+    /// and {output} the output's full path (only the program is taken as a path, as for each-steps). What each said is
+    /// {after.NAME} (0.14.0), for the review item. The first that exits non-zero, or can't be started, ends them: why,
+    /// for the failed item; null when they all ran.</summary>
+    private static string? RunAfter(JobKind job, JobsConfig settings, string target, string shown, Func<string, object?> value,
+        Dictionary<string, object?> values, CliHost host, Action<string> log)
     {
         object? AfterValue(string name) => name == "output" ? target : value(name);
         for (var i = 0; i < job.After.Count; i++)
@@ -916,6 +970,7 @@ public static class Cli
                 try
                 {
                     var (exit, output) = host.RunStep(argv, settings.Dir);
+                    values[$"after.{after.Name}"] = output.Trim();   // what it said, for the review item (0.14.0)
                     var said = PyStr.Head(output.Trim().Replace("\r\n", " ").Replace('\n', ' '), 300);
                     if (exit == 0)
                     {
@@ -937,7 +992,7 @@ public static class Cli
         return null;
     }
 
-    /// <summary>A review item from its template, unless its only_if comes out empty (0.6.0); each field through the
+    /// <summary>A review item from its template, unless its only_if comes out empty (0.6.0) or its unless doesn't (0.14.0); each field through the
     /// outbound guard's redaction (0.13.0: a need-to-know term becomes its alias), as items are shown on screen.</summary>
     private static void AddItem(JobsConfig settings, ReviewTemplate? review, Func<string, object?> value, Func<string, string> safe)
     {
@@ -945,6 +1000,8 @@ public static class Cli
             return;
         if (review.OnlyIf is { } onlyIf && (Jobs.Fill(onlyIf, value, single: true) ?? "").Trim().Length == 0)
             return;
+        if (review.Unless is { } unless && (Jobs.Fill(unless, value, single: true) ?? "").Trim().Length > 0)
+            return;   // 0.14.0: only when the template comes out empty
         new QueueFile(file, settings.ReviewLock).Add(review.Source, review.Type, Fields(review, value, safe));
     }
 
@@ -1037,11 +1094,30 @@ public static class Cli
             return;
         }
         var argv = step.Run!.Select(context.Fill).Select(a => a.Contains('/') || a.Contains('\\') ? settings.Resolve(a) : a).ToList();
-        var (exit, output) = host.RunStep(argv, settings.Dir);
+        string? to = null, kept = null;
+        int exit;
+        string output;
+        if (step.To is { } toTemplate)
+        {
+            // `to` (0.14.0): a read-only tool's answer (calendar-report, md-inbox list --json) kept for Claude, with no script.
+            to = settings.Resolve(context.Fill(toTemplate));
+            string err;
+            (exit, kept, err) = host.Capture(argv, settings.Dir);
+            output = (err.Trim().Length > 0 ? err : kept).Trim();
+        }
+        else
+            (exit, output) = host.RunStep(argv, settings.Dir);
         if (step.NothingToDoExit is { } nothing && exit == nothing)
             throw new NothingToDoException(PyStr.Head(output, 300));
         if (exit != 0)
             throw new InvalidDataException($"prepare step {Path.GetFileName(argv[0])} exited {exit}: {PyStr.Head(output, 300)}");
+        if (to is not null)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(to)!);
+            File.WriteAllText(to, kept!, new UTF8Encoding(false));
+            log($"job {job}: prepared {to} ({Path.GetFileName(argv[0])}, {kept!.Length:N0} characters)");
+            return;
+        }
         log($"job {job}: prepared ({Path.GetFileName(argv.Count > 1 ? argv[^1] : argv[0])})");
     }
 

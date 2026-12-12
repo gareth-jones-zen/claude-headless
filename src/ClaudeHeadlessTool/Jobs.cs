@@ -105,11 +105,31 @@ public sealed class JobKind
     /// its alias) put in the first turn's prompt, after its rules and before its first data block, with the line for this
     /// use (summary, shareable or prep). Null: no block.</summary>
     public PromptUse? NeedToKnow { get; init; }
+
+    /// <summary>priority (0.14.0): where the job goes on the queue, higher sooner (default 0; -1000 to 1000).</summary>
+    public int Priority { get; init; }
+
+    /// <summary>wanted_by (0.14.0): a template filled from the input ("{input.wanted_by}"), read as a date; among jobs of
+    /// the same priority, an earlier date goes sooner, and one with a date before one without.</summary>
+    public string? WantedBy { get; init; }
+
+    /// <summary>pick (0.14.0): values chosen by the input from a list the settings give, as {pick.NAME}, the only
+    /// placeholder filled in the claude arguments: the input picks among them and never writes an argument itself.</summary>
+    public IReadOnlyDictionary<string, PickSpec> Picks { get; init; } = new Dictionary<string, PickSpec>();
+}
+
+/// <summary>One pick (0.14.0): `by` (a template, usually "{input.FIELD}") filled and trimmed, then matched against the
+/// keys of `values` (any case); no match: `otherwise`, or, with none, the job fails.</summary>
+public sealed record PickSpec(string Name, string By, IReadOnlyDictionary<string, string> Values, string? Otherwise)
+{
+    public string? Choose(string chosen) =>
+        Values.FirstOrDefault(kv => string.Equals(kv.Key, chosen.Trim(), StringComparison.OrdinalIgnoreCase)).Value ?? Otherwise;
 }
 
 /// <summary>A queue item to add: source, type, and fields, each a template. OnlyIf (0.6.0): the item is added only
-/// when this template comes out non-empty (so "{NOT APPLIED}" adds it only when something wasn't).</summary>
-public sealed record ReviewTemplate(string Source, string Type, IReadOnlyList<(string Key, string Value)> Fields, string? OnlyIf = null);
+/// when this template comes out non-empty (so "{NOT APPLIED}" adds it only when something wasn't).
+/// Unless (0.14.0) is the reverse: the item is added only when this template comes out empty.</summary>
+public sealed record ReviewTemplate(string Source, string Type, IReadOnlyList<(string Key, string Value)> Fields, string? OnlyIf = null, string? Unless = null);
 
 /// <summary>config/claude-headless.toml: the job kinds, and the shared [git] and [review] they use.</summary>
 public sealed class JobsConfig
@@ -228,10 +248,11 @@ public sealed class JobsConfig
                 return null;
             if (v is not TomlTable r)
                 throw Bad(where, $"{key} should be a table: source, type, title and any other fields");
-            var fields = r.Where(kv => kv.Key is not ("source" or "type" or "only_if")).Select(kv =>
+            var fields = r.Where(kv => kv.Key is not ("source" or "type" or "only_if" or "unless")).Select(kv =>
                 (kv.Key, kv.Value as string ?? throw Bad(where, $"{key}.{kv.Key} should be text"))).ToList();
             return new ReviewTemplate(Text(r, "source", $"{where} {key}"), Text(r, "type", $"{where} {key}"), fields,
-                r.TryGetValue("only_if", out _) ? Text(r, "only_if", $"{where} {key}") : null);
+                r.TryGetValue("only_if", out _) ? Text(r, "only_if", $"{where} {key}") : null,
+                r.TryGetValue("unless", out _) ? Text(r, "unless", $"{where} {key}") : null);
         }
 
         // The preamble: true (the default), false (none) or text (instead of the default), top-level or a job's own.
@@ -257,7 +278,7 @@ public sealed class JobsConfig
                 string[] keys = ["name", "prompt", "context", "values", "date", "output", "work", "claude", "timeout_minutes", "sections",
                     "body", "must_match", "empty_items", "replace", "frontmatter", "marker", "commit", "commit_body", "review", "failed", "delete_input",
                     "turn", "extract", "prepare", "fresh_work", "body_template", "table", "commit_also", "notify", "skip", "skipped", "schedule",
-                    "each", "commit_changed", "preamble", "after", "pause", "need_to_know"];
+                    "each", "commit_changed", "preamble", "after", "pause", "need_to_know", "priority", "wanted_by", "pick"];
                 foreach (var key in t.Keys)
                     if (!keys.Contains(key))
                         throw Bad(where, $"has an unknown setting '{key}'");
@@ -371,8 +392,39 @@ public sealed class JobsConfig
                     "prep" => PromptUse.Prep,
                     _ => throw Bad(where, "need_to_know should be summary (the owner's own record), shareable (a version for others) or prep"),
                 };
+                var picks = new Dictionary<string, PickSpec>(StringComparer.Ordinal);
+                if (t.TryGetValue("pick", out var pk))
+                {
+                    if (pk is not TomlTable pickTable)
+                        throw Bad(where, "pick should be a table: each name a table of by, values and otherwise");
+                    foreach (var (pickName, pv2) in pickTable)
+                    {
+                        if (!Regex.IsMatch(pickName, "^[A-Za-z0-9_-]+$", RegexOptions.CultureInvariant))
+                            throw Bad(where, $"pick '{pickName}' should be a name of letters, digits, _ and -");
+                        if (pv2 is not TomlTable one)
+                            throw Bad(where, $"pick.{pickName} should be a table: by, values and otherwise");
+                        foreach (var key in one.Keys)
+                            if (key is not ("by" or "values" or "otherwise"))
+                                throw Bad(where, $"pick.{pickName} has an unknown setting '{key}' (known: by, values, otherwise)");
+                        var choices = Table(one, "values", $"{where} pick.{pickName}");
+                        if (choices.Count == 0 || choices.Values.Any(v => v.Length == 0))
+                            throw Bad(where, $"pick.{pickName} needs values: a table of choices, each to text that isn't empty");
+                        picks[pickName] = new PickSpec(pickName, Text(one, "by", $"{where} pick.{pickName}"), choices,
+                            one.TryGetValue("otherwise", out _) ? Text(one, "otherwise", $"{where} pick.{pickName}") : null);
+                    }
+                }
+                var claudeArgs = Texts(t, "claude", where) is { Count: > 0 } c ? Vars(c) : ["-p", "--output-format", "json"];
+                foreach (var arg in claudeArgs)
+                    foreach (Match used in Jobs.PickPlaceholder().Matches(arg))
+                        if (!picks.ContainsKey(used.Groups[1].Value))
+                            throw Bad(where, $"claude: '{used.Value}' names no pick");
+                var priority = !t.TryGetValue("priority", out var pr) ? 0
+                    : pr is long pl && pl is >= -1000 and <= 1000 ? (int)pl : throw Bad(where, "priority should be a whole number from -1000 to 1000 (higher runs sooner)");
                 kinds[name] = new JobKind
                 {
+                    Priority = priority,
+                    WantedBy = t.TryGetValue("wanted_by", out _) ? Text(t, "wanted_by", where) : null,
+                    Picks = picks,
                     Name = name,
                     Prompt = t.TryGetValue("prompt", out _) ? Resolve(Text(t, "prompt", where)) : null,
                     Turns = turns,
@@ -388,7 +440,7 @@ public sealed class JobsConfig
                     Date = date,
                     Output = Text(t, "output", where),
                     Work = Text(t, "work", where),
-                    Claude = Texts(t, "claude", where) is { Count: > 0 } c ? Vars(c) : ["-p", "--output-format", "json"],
+                    Claude = claudeArgs,
                     TimeoutMinutes = t.TryGetValue("timeout_minutes", out var tm) ? tm is long m && m is >= 1 and <= 240 ? (int)m : throw Bad(where, "timeout_minutes should be 1 to 240") : 15,
                     Sections = sections,
                     Body = body,
@@ -495,6 +547,15 @@ public static partial class Jobs
     /// <summary>A template's placeholders: {name}, {name:format}, {name|text if empty}; {{ and }} for braces.</summary>
     [GeneratedRegex(@"\{\{|\}\}|\{([^{}:|]+)(?::([^{}|]*))?(?:\|([^{}]*))?\}", RegexOptions.CultureInvariant)]
     internal static partial Regex Placeholder();
+
+    /// <summary>{pick.NAME} (0.14.0): the one placeholder filled in the claude arguments; any other braces there are left
+    /// as they are, as they always were.</summary>
+    [GeneratedRegex(@"\{pick\.([A-Za-z0-9_-]+)\}", RegexOptions.CultureInvariant)]
+    internal static partial Regex PickPlaceholder();
+
+    /// <summary>The claude arguments with each {pick.NAME} filled from the picks made for this run.</summary>
+    public static List<string> FillPicks(IReadOnlyList<string> args, IReadOnlyDictionary<string, string> picked) =>
+        args.Select(a => PickPlaceholder().Replace(a, m => picked[m.Groups[1].Value])).ToList();
 
     /// <summary>Fills a template. Values may be text, a list (joined with "; ") or a date (formatted). A line template
     /// ending "?" is left out (null) when any of its placeholders came out empty. single: values trimmed to one line.</summary>
