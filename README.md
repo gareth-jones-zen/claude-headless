@@ -418,6 +418,10 @@ file** (each with its input and what it writes): `finalise-summary.toml` and `re
   id, `{commit.error}` why it wasn't. The **output** is then a receipt, written after the commit and not committed
   (put it outside the folder); with `--out`, Claude still edits but nothing is committed. A job that fails leaves its
   edits uncommitted for a person to look at (`git diff`), or for a rerun to commit.
+- **A repository a sync client (OneDrive) has rolled back isn't committed into** (0.14.1, background-tools-lib's
+  `SyncRollback`), by an in-place job or a `commit`: the files stay written, the log says "commit failed: git: not
+  committing: ...", `{commit.error}` says why, and `originals` keeps the as-written copy as for any commit that didn't
+  land. Repair it first (`right-hand repair-git` where the kit is installed).
 - **`only_if`** in a `review`, `skipped` or `failed` table adds the item only when the template comes out non-empty:
   `only_if = "{NOT APPLIED}{inbox.failed}"` raises it only when something wasn't applied.
 - **`{input.name}`** is the input file's name without `.json`: an output named after the request.
